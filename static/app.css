@@ -25,3 +25,4 @@ pre{margin:0;padding:12px;overflow:auto;max-height:66vh;background:var(--card);b
 
 .scroll{background:var(--card)}.find>.b{justify-self:start}a{color:var(--ac);text-underline-offset:3px}td>.b,p>.b,div>.b{vertical-align:middle}
 textarea{font:13px ui-monospace,Menlo,monospace;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:4px;padding:8px;width:100%}
+.pt{white-space:normal;min-width:230px;overflow-wrap:anywhere}.pt .mut{font-size:12px}.nt{white-space:normal;min-width:0;max-width:220px}

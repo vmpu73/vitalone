@@ -2,6 +2,8 @@
 
 NSX 환경의 장애를 실시간으로 확인하는 어플라이언스이다. NSX Manager, Edge, ESX 호스트에 에이전트를 설치하지 않고 API와 SSH로 접속해 값을 읽는다. 과거 추세와 용량 관리는 VCF Operations, 흐름 분석은 VCF Operations for Networks에서 확인한다.
 
+화면에서 진행하는 순서와 캡처는 [사용 설명서](docs/사용설명서.md)에 있다.
+
 ## 1. 기능
 
 | 메뉴 | 확인할 수 있는 것 |
@@ -35,9 +37,9 @@ ESX의 SSH와 Edge의 root SSH는 작업할 때만 켜고 끝나면 끈다. 장�
 
 ## 3. 배포
 
-1. `nsx-troubleshooter-<버전>.ova`의 SHA-256 값을 함께 받은 `.sha256` 파일과 비교한다.
+1. `nsx-troubleshooter-<버전>.ova`의 SHA-256 값을 함께 다운로드한 `.sha256` 파일과 비교한다.
 2. vSphere Client에서 **Deploy OVF Template**을 실행하고 OVA를 선택한다.
-3. 디스크 형식은 Thin Provision, 네트워크는 관리망을 선택한다.
+3. 디스크 형식은 Thin Provision, 네트워크는 Management Network를 선택한다.
 4. Customize template에서 값을 입력한다.
 
 | 항목 | 입력 값 | 비우면 |
@@ -62,10 +64,10 @@ ESX의 SSH와 Edge의 root SSH는 작업할 때만 켜고 끝나면 끈다. 장�
 
 ## 4. 장비에 주는 영향
 
-- **Edge 실시간 조회는 서비스 코어를 사용한다.** 4 vCPU Edge VM에서 잰 증가량은 2초 간격 약 20%p, 5초 간격 약 10~15%p, 10초 간격은 측정 오차 수준이다. Datapath 코어는 변화가 없었다. 바쁜 Edge에서는 10초를 사용한다.
+- **Edge 실시간 조회는 서비스 코어를 사용한다.** 4 vCPU Edge VM에서 5초와 10초 간격 모두 평균 10~20%p 증가했고, 처음 여는 약 20초는 평균 30%p 안팎 증가하며 순간 100%에 닿았다. 조회하지 않을 때도 NSX 자체 작업으로 평균 28~49%, 순간 100%였다. Datapath 코어는 변화가 없었다. 화면의 서비스 코어 값은 조회 간격의 평균이다. 바쁜 Edge에서는 10초를 선택하고 필요한 동안만 연다.
 - Datapath 코어 값은 `get dataplane perfstats`로 10초에 한 번 갱신한다. `get dataplane cpu stats`와 NSX API의 코어 값은 약 1분 늦게 바뀌므로 사용하지 않는다.
 - esxtop과 실시간 조회는 화면을 떠나면 멈춘다.
-- 캡처는 SSH로 흘려 받아 장비에 pcap을 남기지 않는다. 지점당 100 MB, 최대 300초, 패킷당 256바이트로 제한한다.
+- 캡처는 SSH로 전송해 장비에 pcap을 남기지 않는다. 지점당 100 MB, 최대 300초, 패킷당 256바이트로 제한한다.
 - Edge 캡처 세션은 비어 있는 1~5번만 사용하고, 어플라이언스가 만든 세션만 지운다. 비정상 종료로 남은 세션은 다음 시작 때 지운다.
 - 명령 입력창은 없으며 정해진 명령만 실행한다. 로그인, 캡처, 시험, 설정 변경은 실행 이력에 남는다.
 
@@ -82,7 +84,7 @@ ESX의 SSH와 Edge의 root SSH는 작업할 때만 켜고 끝나면 끈다. 장�
 | 항목 | 내용 |
 |---|---|
 | NSX 9.x Edge 인터페이스 캡처 | 실행을 막아 두었다. 9.1.1 Edge에서 tcpdump가 비정상 종료하는 것이 확인되었다 |
-| Bare Metal Edge | 4.2.3 장비에서 받은 출력으로 조회 해석만 확인했다. 실시간 조회와 인터페이스 캡처는 시험 적용에서 확인한다 |
+| Bare Metal Edge | 4.2.3 장비에서 수집한 출력으로 조회 해석만 확인했다. 실시간 조회와 인터페이스 캡처는 시험 적용에서 확인한다 |
 | 9.x, L2 Bridge, IPv6, Antrea, VPC · Project, Federation | 검증하지 않음 |
 | Avi Load Balancer | 포함하지 않음 |
 | 규모 | Edge 2대, 호스트 2대 환경에서 검증. 대규모 환경은 시험 적용 후 사용 |
@@ -99,4 +101,4 @@ ESX의 SSH와 Edge의 root SSH는 작업할 때만 켜고 끝나면 끈다. 장�
 | 암호 분실 | ntsadmin으로 로그인 후 `sudo -u nts NT_DATA=/var/lib/nsx-troubleshooter /opt/nsx-troubleshooter/venv/bin/python /opt/nsx-troubleshooter/app/server.py adduser admin admin` 실행, 새 암호 입력 |
 | 캡처 보관 | 최근 200건 또는 8 GB를 넘으면 오래된 것부터 삭제 |
 | 업그레이드 | `nsx-troubleshooter-<버전>-upgrade.tgz`를 ntsadmin 계정으로 올린 뒤 `tar xzf`로 풀고 `sudo bash nsx-troubleshooter-<버전>/deploy/upgrade.sh` 실행. 시작에 실패하면 이전 버전으로 되돌린다 |
-| 철수 | VM 삭제, NSX · Edge · ESX에서 사용한 계정 암호 변경, SSH 비활성화 |
+| 사용 종료 | VM 삭제, NSX · Edge · ESX에서 사용한 계정 암호 변경, SSH 비활성화 |

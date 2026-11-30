@@ -281,7 +281,7 @@ def point(r):
 async def cap_packets(r): return J(await off(C.packets, r.match_info['cid'], point(r)))
 
 
-@need('operator')                      # pcap에는 업무 데이터가 들어 있을 수 있어 캡처 권한자만 내려받는다
+@need('operator')                      # pcap에는 업무 데이터가 들어 있을 수 있어 캡처 권한자만 다운로드한다
 async def cap_file(r):
     n = point(r); p = C.path(r.match_info['cid'], n); S.audit(r['u']['name'], 'capture.download', id=r.match_info['cid'], point=n)
     if not os.path.exists(p): raise ValueError('파일이 없습니다')

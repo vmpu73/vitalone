@@ -134,6 +134,7 @@ class Fabric:
         self.store, self.c, self.nsx = store, c, NSX(c)
         self.conns, self.lock, self.tree_, self.idx = {}, threading.Lock(), None, {}
         self.pool, self.tops, self.perf = cf.ThreadPoolExecutor(16), {}, {}
+        self.stat = {}
 
     def ssh(self, kind, ip):
         with self.lock:
@@ -248,21 +249,26 @@ class Fabric:
         elif k == 'edge':
             # cpu stats와 NSX API의 코어 값은 약 1분 늦게 바뀌므로 쓰지 않는다(실측). Datapath는 perfstats, 나머지는 /proc/stat 차이
             pc = self.perf.get(x['ip'], (0, '')); live = self.ssh('edge2', x['ip'])
-            f = self.pool.submit(self.ssh('edge2', x['ip']).cli, 'get firewall interfaces | json')
-            z = self.pool.submit(self.ssh('edgeroot', x['ip']).run, 'grep "^cpu[0-9]" /proc/stat; sleep 1; echo @; grep "^cpu[0-9]" /proc/stat; grep -E "^Mem(Total|Available)" /proc/meminfo') if self.c.get('edge_root_pw') else None
+            # 코어 값은 앞 조회부터 지금까지의 평균(조회 명령이 도는 1초만 재면 그 명령의 부하가 100%로 보인다)
+            P, mem, old = None, {}, self.stat.get(x['ip'])
+            if self.c.get('edge_root_pw'):
+                try:
+                    fresh = old and 1 < time.time() - old[0] < 60
+                    o = self.ssh('edgeroot', x['ip']).run(('' if fresh else 'grep "^cpu[0-9]" /proc/stat; sleep 1; echo @; ') + 'grep "^cpu[0-9]" /proc/stat; grep -E "^Mem(Total|Available)" /proc/meminfo')
+                    H = [{m[0]: list(map(int, m[1].split()[:8])) for m in re.findall(r'^cpu(\d+)\s+(.*)$', h, re.M)} for h in o.split('@')]
+                    P = [old[1] if fresh else H[0], H[-1]]; mem = dict(re.findall(r'Mem(Total|Available):\s+(\d+)', o))
+                    if not old or time.time() - old[0] > 1: self.stat[x['ip']] = (time.time(), H[-1])
+                except Exception: P = None      # root 접속이 안 되면 이 항목만 빠진다
+            f = self.pool.submit(live.cli, 'get firewall interfaces | json')
             dp = set()
             if time.time() - pc[0] > 9.5: pc = self.perf[x['ip']] = (time.time(), live.cli('get dataplane perfstats 1'))      # Edge 서비스 코어를 많이 써서 10초에 한 번만
             for q in next((w['CpuStats'] for w in js(pc[1]) if 'CpuStats' in w), []):
                 if not re.match(r'\d', str(q.get('usage'))): continue
                 dp.add(str(q['core'])); g['코어 %s %%' % q['core']] = num(q['usage']); g['slowpath 코어 %s pps' % q['core']] = num(q.get('slowpath'))
-            if z:
-                try:
-                    o = z.result(); P = [{m[0]: list(map(int, m[1].split()[:8])) for m in re.findall(r'^cpu(\d+)\s+(.*)$', h, re.M)} for h in o.split('@')]
-                    for k in P[0]:
-                        d = [m - n for m, n in zip(P[1][k], P[0][k])]
-                        if k not in dp and sum(d): g['서비스 코어 %s %%' % k] = round(100 * (1 - (d[3] + d[4]) / sum(d)), 1)
-                    m = dict(re.findall(r'Mem(Total|Available):\s+(\d+)', o)); g['메모리 사용 %'] = round(100 * (1 - int(m['Available']) / int(m['Total'])), 1)
-                except Exception: pass      # root 접속이 안 되면 이 항목만 빠진다
+            for k in P[0] if P else ():
+                d = [m - n for m, n in zip(P[1].get(k, []), P[0][k])]
+                if k not in dp and sum(d): g['서비스 코어 %s %%' % k] = round(100 * (1 - (d[3] + d[4]) / sum(d)), 1)
+            if mem.get('Total') and mem.get('Available'): g['메모리 사용 %'] = round(100 * (1 - int(mem['Available']) / int(mem['Total'])), 1)
             for p in x['children']:
                 if p['kind'] != 'pport': continue
                 st, n = js(live.cli('get physical-port %s stats | json' % p['lif'])), p['lif']; q = st.get('queues') or []
