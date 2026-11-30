@@ -7,3 +7,4 @@ dist/
 evidence/
 .DS_Store
 tests/ui_check.py
+tools/
