@@ -40,7 +40,10 @@ ESX의 SSH와 Edge의 root SSH는 작업할 때만 켜고 끝나면 끈다. 장�
 1. `nsx-troubleshooter-<버전>.ova`의 SHA-256 값을 함께 다운로드한 `.sha256` 파일과 비교한다.
 2. vSphere Client에서 **Deploy OVF Template**을 실행하고 OVA를 선택한다.
 3. 디스크 형식은 Thin Provision, 네트워크는 Management Network를 선택한다.
-4. Customize template에서 값을 입력한다.
+4. Customize template에서 아래 표의 값을 입력한다.
+5. 전원을 켜고 1~2분 뒤 `https://<IP>/`에 `admin`으로 로그인한다. 인증서는 자체 서명이다.
+6. 설정 › 접속 대상에 NSX Manager와 계정을 입력하고 **연결 확인 후 저장**을 실행한다.
+7. 설정 › 사용자에서 작업자 계정을 추가한다.
 
 | 항목 | 입력 값 | 비우면 |
 |---|---|---|
@@ -49,10 +52,6 @@ ESX의 SSH와 Edge의 root SSH는 작업할 때만 켜고 끝나면 끈다. 장�
 | 호스트 이름 | FQDN 가능 | nsx-troubleshooter |
 | 웹 admin 암호 | 10자 이상 | 배포 불가 |
 | 콘솔 · SSH 계정 ntsadmin 암호 | 10자 이상, 콜론 제외 | 배포 불가 |
-
-5. 전원을 켜고 1~2분 뒤 `https://<IP>/`에 `admin`으로 로그인한다. 인증서는 자체 서명이다.
-6. 설정 › 접속 대상에 NSX Manager와 계정을 입력하고 **연결 확인 후 저장**을 실행한다.
-7. 설정 › 사용자에서 작업자 계정을 추가한다.
 
 배포 속성의 암호는 vCenter의 VM vApp 속성에 남는다. 배포 후 웹에서 admin 암호를 바꾸고, SSH로 로그인해 `passwd`로 ntsadmin 암호를 바꾼다.
 
