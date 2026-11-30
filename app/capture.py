@@ -35,8 +35,10 @@ class Captures:
             except Exception: pass
         return done
 
-    def start(self, who, ids, expr, secs):
-        fab = self.fab(); secs = int(secs); per = [(i, None) if isinstance(i, str) else (str(i['id']), i.get('expr')) for i in ids]
+    def start(self, who, ids, expr, secs, snap=256):
+        fab = self.fab(); secs = int(secs); snap = int(snap)
+        if snap not in (256, 1600, 65535): raise ValueError('패킷 저장 크기가 올바르지 않습니다')
+        per = [(i, None) if isinstance(i, str) else (str(i['id']), i.get('expr')) for i in ids]
         if not 1 <= len(per) <= MAXP: raise ValueError('캡처 지점은 1~%d개입니다' % MAXP)
         if not 1 <= secs <= MAXS: raise ValueError('캡처 시간은 1~%d초입니다' % MAXS)
         if len([1 for d in self.run.values()]) >= 2: raise ValueError('동시에 실행할 수 있는 캡처는 2건입니다')
@@ -54,12 +56,18 @@ class Captures:
         for ip in {p['edge'] for p in pts if p['edge']}:
             if len([p for p in pts if p['edge'] == ip]) > 5: raise ValueError('Edge 하나에서 동시에 잡을 수 있는 지점은 5개입니다(%s)' % ip)
         cid = time.strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(3)
-        os.makedirs(os.path.join(self.dir, cid)); d = {'id': cid, 't': time.time(), 'who': who, 'expr': expr, 'secs': secs, 'state': 'running', 'points': pts, 'stop': False}
+        os.makedirs(os.path.join(self.dir, cid)); d = {'id': cid, 't': time.time(), 'who': who, 'expr': expr, 'secs': secs, 'snap': snap, 'state': 'running', 'points': pts, 'stop': False}
         self.run[cid] = d; self._save(d); self.store.audit(who, 'capture.start', id=cid, points=[p['name'] for p in pts], expr=expr, secs=secs)
         threading.Thread(target=self._all, args=(d, fab), daemon=True).start()
         return cid
 
-    def prune(self, keep=200, size=8 << 30):
+    def add_file(self, who, name, src):
+        cid = time.strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(3); os.makedirs(os.path.join(self.dir, cid)); n = os.path.getsize(src); shutil.move(src, self.path(cid, 0))
+        d = {'id': cid, 't': time.time(), 'who': who, 'expr': '', 'secs': 0, 'state': 'done', 'upload': name, 'points': [{'id': '', 'name': name, 'expr': '', 'state': 'done', 'bytes': n, 'pkts': 0, 'warn': '', 'edge': None, 'dev': None, 'base': ''}], 'stop': False}
+        self._save(d); self.store.audit(who, 'capture.upload', id=cid, name=name); return cid
+
+    def prune(self, keep=None, size=8 << 30):
+        keep = keep or (self.store.get('settings') or {}).get('keep', 200)
         """오래된 캡처부터 지워 디스크가 차지 않게 한다(최근 200건, 8 GB)."""
         tot = 0
         for n, c in enumerate(self.store.q('select id from cap order by t desc')):
@@ -116,7 +124,7 @@ class Captures:
             try:
                 if x['kind'] in ('lif', 'pport'):
                     sid = self._open(fab, x); p['sid'] = sid; c = own = fab.fresh('edgeroot', x['edge'])      # Edge는 연결 하나당 채널 수가 적어 지점마다 연결을 따로 쓴다
-                    cmd = 'exec timeout -s INT %d tcpdump -U -nni span-%d -Z root -s 256 -w - %s' % (secs, sid, shlex.quote(e))
+                    cmd = 'exec timeout -s INT %d tcpdump -U -nni span-%d -Z root -s %d -w - %s' % (secs, sid, d.get('snap', 256), shlex.quote(e))
                 else:
                     c = own = fab.fresh('host', x['host']); st = p['_stage']
                     src = {'vmnic': '--uplink %s --dir 2' % x['name'], 'vmk': '--vmk %s --dir 2' % x['name'], 'vnic': '--dvfilter %s --stage %s' % (x.get('filter'), st) if st in ('pre', 'post') else '--switchport %s --dir 2' % x['port']}[x['kind']]
@@ -125,7 +133,7 @@ class Captures:
                     noself = 'not (host %s and tcp port 22)' % x['host'] if x['kind'] in ('vmnic', 'vmk') else ''
                     f = ' and '.join(filter(None, [noself, f]))
                     tag = 'nt%s%02d' % (d['id'][-6:], n)
-                    cmd = "echo Y | timeout -t %d -s INT pktcap-uw %s -s 256 -o - 2>/dev/null | tcpdump-uw -U -r - -w - %s" % (secs, src, shlex.quote(f))
+                    cmd = "echo Y | timeout -t %d -s INT pktcap-uw %s -s %d -o - 2>/dev/null | tcpdump-uw -U -r - -w - %s" % (secs, src, d.get('snap', 256), shlex.quote(f))
                 c.transport()                                   # 로그인까지 끝낸 뒤 함께 출발해야 시작 시각이 맞는다
             except Exception:
                 gate.abort(); raise

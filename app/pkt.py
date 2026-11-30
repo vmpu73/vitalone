@@ -1,0 +1,172 @@
+"""패킷 분석 — tshark(Wireshark 해석 엔진)를 별도 프로세스로 실행한다. 셸을 거치지 않고, 시간과 크기를 제한한다."""
+import collections, os, re, resource, shutil, subprocess, tempfile, threading, xml.etree.ElementTree as ET
+TS = shutil.which('tshark') or next((p for p in ('/usr/bin/tshark', '/Applications/Wireshark.app/Contents/MacOS/tshark') if os.path.exists(p)), None)
+MAXROW = 60000
+CACHE, LOCK, SLOT, COL = collections.OrderedDict(), threading.Lock(), threading.BoundedSemaphore(3), {}
+HOME = tempfile.mkdtemp(prefix='ts-')
+
+
+def _lim():
+    if os.uname().sysname == 'Linux': resource.setrlimit(resource.RLIMIT_AS, (3 << 30, 3 << 30)); resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+def run(args, timeout=60, cap=64 << 20):
+    if not TS: raise ValueError('이 어플라이언스에 패킷 해석 엔진(tshark)이 없습니다. 새 OVA로 배포하십시오')
+    with SLOT, tempfile.TemporaryFile() as o, tempfile.TemporaryFile() as e:
+        try: r = subprocess.run([TS] + ([] if args[0] in ('-G', '-v') else ['-n']) + args, stdout=o, stderr=e, stdin=subprocess.DEVNULL, timeout=timeout, preexec_fn=_lim, env={'HOME': HOME, 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
+        except subprocess.TimeoutExpired: raise ValueError('분석이 %d초 안에 끝나지 않았습니다. 필터로 범위를 좁히십시오' % timeout)
+        e.seek(0); err = e.read(4000).decode(errors='replace'); o.seek(0); t = o.read(cap).decode(errors='replace')
+        if r.returncode and not t:
+            m = [l for l in err.splitlines() if l.strip() and 'Running as' not in l]; raise ValueError('필터 또는 파일 오류: ' + (' '.join(m)[:300] or '알 수 없는 오류'))
+        return t
+
+
+def flt(f):
+    f = (f or '').strip()
+    if len(f) > 1000 or '\n' in f or '\0' in f: raise ValueError('표시 필터가 올바르지 않습니다')
+    return ['-Y', f] if f else []
+
+
+def cols():
+    with LOCK:
+        if not COL:
+            g = set(re.findall(r'\t(_ws\.col\.\w+)\t', run(['-G', 'fields'], cap=96 << 20)))
+            for k, a in (('src', ('_ws.col.def_src', '_ws.col.Source')), ('dst', ('_ws.col.def_dst', '_ws.col.Destination')), ('proto', ('_ws.col.protocol', '_ws.col.Protocol')), ('info', ('_ws.col.info', '_ws.col.Info'))): COL[k] = next((x for x in a if x in g), a[-1])
+        return COL
+
+
+NAMES = ['no', 'time', 'abs', 'src', 'dst', 'proto', 'len', 'info', 'intf', 'stream', 'ustream', 'bad', 'rst', 'syn', 'sport', 'dport']
+KEY = {'no': 0, 'time': 1, 'src': 3, 'dst': 4, 'proto': 5, 'len': 6, 'info': 7}
+
+
+def color(r):
+    p = r[5]
+    if r[11]: return 'bad'
+    if r[12] in ('1', 'True'): return 'rst'
+    if p.startswith('HTTP'): return 'http'
+    if r[13] in ('1', 'True'): return 'syn'
+    if p.startswith('TCP') or p.startswith('TLS') or p.startswith('SSL'): return 'tcp'
+    if p in ('DNS', 'UDP', 'DHCP', 'NTP', 'SYSLOG', 'QUIC'): return 'udp'
+    if p.startswith('ICMP'): return 'icmp'
+    if p == 'ARP': return 'arp'
+    if p in ('BGP', 'OSPF', 'BFD Control', 'STP', 'LLDP', 'LACP', 'VRRP'): return 'rt'
+    return ''
+
+
+def rows(path, f):
+    k = (path, os.path.getmtime(path), f)
+    with LOCK:
+        if k in CACHE: CACHE.move_to_end(k); return CACHE[k]
+    c = cols(); a = ['-r', path] + flt(f) + ['-T', 'fields', '-E', 'separator=/t', '-E', 'occurrence=f', '-E', 'quote=n']
+    for e in ('frame.number', 'frame.time_relative', 'frame.time_epoch', c['src'], c['dst'], c['proto'], 'frame.len', c['info'], 'frame.interface_id', 'tcp.stream', 'udp.stream', 'tcp.analysis.flags', 'tcp.flags.reset', 'tcp.flags.syn', 'tcp.srcport', 'tcp.dstport'): a += ['-e', e]
+    o = []
+    for l in run(a, 120, 256 << 20).split('\n'):
+        r = l.split('\t')
+        if len(r) < 16: continue
+        o.append(r[:16] + [color(r)])
+        if len(o) >= MAXROW: break
+    with LOCK:
+        CACHE[k] = o
+        while len(CACHE) > 8 or sum(map(len, CACHE.values())) > 4 * MAXROW and len(CACHE) > 1: CACHE.popitem(False)
+    return o
+
+
+def lst(path, q):
+    R = mrows(path, q.get('f', '')) if isinstance(path, list) else rows(path, q.get('f', '')); s = q.get('sort', '')
+    if s.lstrip('-') in KEY:
+        i = KEY[s.lstrip('-')]; num = i in (0, 1, 6); R = sorted(R, key=lambda r: float(r[i] or 0) if num else r[i].lower(), reverse=s.startswith('-'))
+    a = max(0, int(q.get('off', 0))); n = min(1000, int(q.get('lim', 300))); at = -1
+    if q.get('find'): at = next((i for i, r in enumerate(R) if r[0] == q['find']), -1)
+    return {'total': len(R), 'cut': len(R) >= MAXROW, 'off': a, 'rows': R[a:a + n], 'at': at, 'time': [R[0][2], R[-1][2]] if R else []}
+
+
+def detail(path, no):
+    no = int(no)
+    if not 1 <= no <= 10_000_000: raise ValueError('패킷 번호가 올바르지 않습니다')
+    x = ET.fromstring(run(['-r', path, '-c', str(no), '-Y', 'frame.number==%d' % no, '-T', 'pdml'], 90)); p = x.find('packet')
+    if p is None: raise ValueError('없는 패킷입니다')
+    def node(e):
+        s = e.get('showname') or e.get('show') or e.get('name') or ''
+        return {'t': s, 'n': e.get('name', ''), 'v': e.get('show', ''), 'p': int(e.get('pos') or 0), 's': int(e.get('size') or 0), 'c': [node(c) for c in e if c.get('hide') != 'yes' and (c.get('name') or c.get('show') or len(c))]}
+    hx = run(['-r', path, '-c', str(no), '-Y', 'frame.number==%d' % no, '-x', '-P'], 90); b, done = '', False
+    for l in hx.splitlines():
+        m = re.match(r'^([0-9a-f]{4,8})  ((?:[0-9a-f]{2} ?){1,16})', l)
+        if m:
+            if int(m.group(1), 16) == 0 and b: break      # 두 번째 자료(재조립)부터는 쓰지 않는다
+            b += m.group(2).replace(' ', '')
+    return {'tree': [node(e) for e in p if e.tag == 'proto' and e.get('name') != 'geninfo'], 'hex': b}
+
+
+def table(t):
+    out = []
+    for l in t.splitlines():
+        m = re.match(r'^(\S+)\s+<->\s+(\S+)\s+(\d+)\s+([\d.,]+ ?\w+)\s+(\d+)\s+([\d.,]+ ?\w+)\s+(\d+)\s+([\d.,]+ ?\w+)\s+([\d.]+)\s+([\d.]+)', l)
+        if m: out.append([m.group(1), m.group(2), int(m.group(7)), m.group(8), int(m.group(5)), m.group(6), int(m.group(3)), m.group(4), float(m.group(9)), float(m.group(10))])
+    return out
+
+
+def stats(path, k, f, RR=None):
+    f = (f or '').strip(); flt(f); z = ',' + f if f else ''
+    if k in ('tcp', 'udp', 'ip', 'eth'): return {'cols': ['주소 A', '주소 B', '패킷', '크기', 'A → B 패킷', 'A → B 크기', 'B → A 패킷', 'B → A 크기', '시작(초)', '기간(초)'], 'rows': table(run(['-r', path, '-q', '-z', 'conv,%s%s' % (k, z)], 90)), 'num': [2, 4, 6, 8, 9]}
+    if k == 'ep':
+        d = {}
+        for r in rows(path, f):
+            n = int(r[6] or 0)
+            for x, s in ((r[3], 1), (r[4], 0)):
+                if re.match(r'^[\d.]+$|^[0-9a-f:]+:[0-9a-f:]+$', x):
+                    e = d.setdefault(x, [0] * 6); e[0] += 1; e[1] += n; e[2 if s else 4] += 1; e[3 if s else 5] += n
+        o = [[k] + v for k, v in d.items()]
+        return {'cols': ['주소', '패킷', '바이트', '송신 패킷', '송신 바이트', '수신 패킷', '수신 바이트'], 'rows': o, 'num': [1, 2, 3, 4, 5, 6]}
+    if k == 'phs':
+        o = []
+        for l in run(['-r', path, '-q', '-z', 'io,phs%s' % z], 90).splitlines():
+            m = re.match(r'^(\s*)(\S+)\s+frames:(\d+) bytes:(\d+)', l)
+            if m: o.append([m.group(1) + m.group(2), int(m.group(3)), int(m.group(4)), len(m.group(1)) // 2])
+        return {'phs': o}
+    if k == 'expert':
+        o, sev = [], ''
+        for l in run(['-r', path, '-q', '-z', 'expert%s' % z], 90).splitlines():
+            m = re.match(r'^(Errors|Warns|Notes|Chats)', l); sev = m.group(1) if m else sev
+            m = re.match(r'^\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+)', l)
+            if m: o.append([{'Errors': '오류', 'Warns': '경고', 'Notes': '참고', 'Chats': '정보'}.get(sev, sev), int(m.group(1)), m.group(2), m.group(3), m.group(4)])
+        return {'cols': ['심각도', '건수', '분류', '프로토콜', '내용'], 'rows': o, 'num': [1]}
+    if k == 'io':
+        R = RR or rows(path, f); d, bad = collections.Counter(), collections.Counter(); b = collections.Counter(); w = max([float(r[1] or 0) for r in R] or [1]); st = next(s for s in (.1, .5, 1, 2, 5, 10) if w / s <= 600 or s == 10)
+        for r in R:
+            t = int(float(r[1] or 0) / st); d[t] += 1; b[t] += int(r[6] or 0); bad[t] += bool(r[11])
+        n = int(w / st) + 1; return {'step': st, 'pk': [d[i] for i in range(n)], 'by': [b[i] for i in range(n)], 'bad': [bad[i] for i in range(n)]}
+    raise ValueError('없는 통계입니다')
+
+
+def follow(path, proto, sid):
+    if proto not in ('tcp', 'udp', 'http', 'tls'): raise ValueError('따라갈 수 없는 프로토콜입니다')
+    t = run(['-r', path, '-q', '-z', 'follow,%s,raw,%d' % (proto, int(sid))], 90); a = re.search(r'Node 0: (\S+)', t); b = re.search(r'Node 1: (\S+)', t); o, n = [], 0
+    for l in t.splitlines():
+        m = re.match(r'^(\t?)([0-9a-f]{2,})$', l)
+        if m and n < 400000:
+            x = bytes.fromhex(m.group(2)); n += len(x)
+            s = x.decode('utf-8', 'replace'); s = ''.join(c if c in '\r\n\t' or c.isprintable() and c != '\ufffd' else '.' for c in s)
+            if o and o[-1][0] == (1 if m.group(1) else 0): o[-1][1] += s; o[-1][2] += len(x)
+            else: o.append([1 if m.group(1) else 0, s, len(x)])
+    return {'a': a.group(1) if a else '', 'b': b.group(1) if b else '', 'seg': o, 'cut': n >= 400000}
+
+
+def mrows(files, f):
+    """여러 지점을 시간순으로 합친다. 해석은 지점마다 따로 한다 — 한 파일로 합쳐 해석하면 같은 패킷이 재전송으로 잘못 보인다."""
+    o = []
+    with __import__('concurrent.futures').futures.ThreadPoolExecutor(3) as ex:
+        for (n, _), R in zip(files, ex.map(lambda x: rows(x[1], f), files)): o += [r[:8] + [str(n)] + r[9:] for r in R]
+    o.sort(key=lambda r: float(r[2] or 0)); t0 = float(o[0][2]) if o else 0
+    for r in o: r[1] = '%.6f' % (float(r[2] or 0) - t0)
+    return o[:MAXROW]
+
+
+def mstats(files, names, k, f):
+    if k == 'io': return stats(None, k, f, mrows(files, f))
+    if k == 'phs': return {'phs': [x for n, p in files for x in [['%d. %s' % (n + 1, names[n]), 0, 0, -1]] + stats(p, k, f)['phs']]}
+    o = None
+    for n, p in files:
+        s = stats(p, k, f)
+        if not o: o = {'cols': ['지점'] + s['cols'], 'rows': [], 'num': [v + 1 for v in s['num']]}
+        o['rows'] += [['%d. %s' % (n + 1, names[n])] + r for r in s['rows']]
+    return o

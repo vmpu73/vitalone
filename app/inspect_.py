@@ -78,6 +78,7 @@ def eports(f, x): return T(['포트', '링크', '속도', 'Duplex', 'MAC', '수�
 
 
 def gfw_rules(f, x):
+    if not x.get('gfw'): return T(['룰'], [], (), '이 인터페이스에는 게이트웨이 방화벽과 NAT가 적용되지 않습니다')
     j = js(f.cli(x['edge'], 'get firewall %s ruleset rules | json' % x['lif'])); st, cur = {}, None
     for l in f.cli(x['edge'], 'get firewall %s ruleset stats' % x['lif']).splitlines():
         m = re.match(r'\s*(Rule ID|Hits|Active connections|Input packets|Output packets|Evaluations)\s*:\s*(\d+)', l)
@@ -154,3 +155,55 @@ def view(f, x, key):
     for k, t, fn in VIEWS.get(x['kind'], []):
         if k == key: return fn(f, x)
     raise ValueError('없는 조회 항목입니다')
+
+
+# Edge 코어 — DPDK(Datapath) 코어와 서비스 코어를 나누고, 서비스 코어를 쓰는 프로세스를 이름으로 묶는다
+import time
+CORE_CMD = r'''cat /proc/cmdline; echo @@; p() { grep "^cpu[0-9]" /proc/stat; echo @P; cat /proc/[0-9]*/stat 2>/dev/null; echo @@; }; FIRSTp; for i in $(pgrep -f 'bin/nginx -u'); do echo $i $(tr '\0' ' ' < /proc/$i/cmdline); done; echo @@; grep -E "^Mem(Total|Available)" /proc/meminfo'''
+GROUP = [(r'^dp-fp', 'dp'), (r'^nginx', 'NSX LB (nginx)'), (r'^(lb-disp|nsx\.disp|W#\d)', 'NSX LB dispatcher'), (r'^(bgpd|zebra|watchfrr|bfdd|staticd|ospfd|mgmtd)', '라우팅 (FRR)'), (r'^datapathd|^dp-', 'datapathd 제어 스레드'), (r'^(nsxa|nsx-edge|nsd|local-|nestdb|nsx-proxy|nsx-opsagent|nsx-agg|netopa|nsx-sha|python)', 'NSX 에이전트'), (r'^(kni|ksoftirqd|kworker|rcu|migration|irq)', '커널')]
+
+
+def cores(f, x):
+    import re as _r
+    d = {'dp': [], 'svc': [], 'proc': [], 'root': False, 'why': ''}
+    for z in next((w['CpuStats'] for w in js(f.cli2(x['ip'], 'get dataplane perfstats 1')) if 'CpuStats' in w), []):
+        if str(z.get('usage'))[:1].isdigit(): d['dp'].append(dict({k: num(z.get(k)) for k in ('usage', 'rx', 'tx', 'slowpath', 'crypto', 'intercore', 'kni')}, core=int(z['core'])))
+    dp = {z['core'] for z in d['dp']}
+    old = f.snap.get(x['ip']); use = old and 3 < time.time() - old[0] < 90      # 앞 조회부터의 평균. 처음 한 번만 2초를 잰다
+    try: o = f.ssh('edgeroot', x['ip']).run(CORE_CMD.replace('FIRST', '' if use else 'p; sleep 2; ')).split('@@\n')
+    except Exception as e:
+        d['why'] = str(e); return d
+    iso = _r.search(r'isolcpus=([\d,-]+)', o[0]); d['root'] = True; d['iso'] = iso.group(1) if iso else ''
+    def part(t):
+        a, _, b = t.partition('@P\n'); c = {int(m[0]): list(map(int, m[1].split()[:8])) for m in _r.findall(r'^cpu(\d+)\s+(.*)$', a, _r.M)}; p = {}
+        for l in b.splitlines():
+            m = _r.match(r'(\d+) \((.*)\) \S (\d+) (.*)', l)
+            if m: w = m.group(4).split(); p[int(m.group(1))] = (m.group(2), int(m.group(3)), int(w[9]) + int(w[10]), int(w[34]), int(w[19]))
+        return c, p
+    if use: c0, p0 = old[1]; c1, p1 = part(o[1])
+    else: (c0, p0), (c1, p1) = part(o[1]), part(o[2])
+    if not old or time.time() - old[0] > 3: f.snap[x['ip']] = (time.time(), (c1, p1))
+    o = ['', '', ''] + o[2 if use else 3:]; d['span'] = round(time.time() - old[0]) if use else 2; tick = 0
+    for k in sorted(c1):
+        v = [b - a for a, b in zip(c0.get(k, c1[k]), c1[k])]; t = sum(v) or 1; tick = max(tick, t)
+        if k not in dp: d['svc'].append({'core': k, 'usage': round(100 * (1 - (v[3] + v[4]) / t), 1), 'user': round(100 * (v[0] + v[1]) / t, 1), 'sys': round(100 * v[2] / t, 1), 'irq': round(100 * (v[5] + v[6]) / t, 1)})
+    lbname = {y['lb']: y['name'] for y in x['children'] if y['kind'] == 'lb'}; owner = {}
+    for l in o[3].splitlines():
+        m = _r.match(r'(\d+) .*-u ([0-9a-f-]{36})', l)
+        if m: owner[int(m.group(1))] = lbname.get(m.group(2), m.group(2)[:8])
+    g = {}
+    for i, (n, pp, t, cpu, st) in p1.items():
+        if n in ('cat', 'sleep', 'bash', 'sh', 'grep', 'pgrep', 'tr') and i not in p0: continue
+        b = p0.get(i); u = 100 * (t - (b[2] if b and b[4] == st else t)) / (tick or 1)
+        if u <= 0: continue
+        if cpu in dp: k = 'dp'
+        elif n == 'datapathd': n, k = 'datapathd(DPDK 포함)', 'dp'
+        else: k = next((v for e, v in GROUP if _r.match(e, n)), '기타')
+        o_ = owner.get(i) or owner.get(pp)
+        d['proc'].append({'pid': i, 'name': n + (' — ' + o_ if o_ else ''), 'group': k, 'cpu': round(u, 1), 'core': cpu})
+        if k != 'dp': g[k] = g.get(k, 0) + u
+    d['proc'].sort(key=lambda z: -z['cpu']); d['proc'] = d['proc'][:40]; d['group'] = sorted(([k, round(v, 1)] for k, v in g.items()), key=lambda z: -z[1])
+    rest = sum(z['usage'] for z in d['svc']) - sum(v for k, v in g.items())
+    if rest > 1: d['group'].append(['짧게 실행된 명령(조회 포함)', round(rest, 1)])
+    m = dict(_r.findall(r'Mem(Total|Available):\s+(\d+)', o[4])); d['mem'] = round(100 * (1 - int(m['Available']) / int(m['Total'])), 1) if len(m) == 2 else None
+    return d

@@ -2,9 +2,16 @@
 import base64, collections, concurrent.futures as cf, hashlib, json, re, threading, time
 import paramiko, requests, urllib3
 from esxtop import Esxtop
+from vsphere import VC, VMC, Pin
 urllib3.disable_warnings()
 UUID = re.compile(r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
 NAME = re.compile(r'^[A-Za-z0-9_.()@ -]{1,90}$')
+
+
+STAT = {'api': 0, 'ssh': 0, 'vc': 0, 'last': 0}      # 장비로 나간 호출 수
+
+
+def hit(k): STAT[k] += 1; STAT['last'] = time.time()
 
 
 AUTH = collections.defaultdict(threading.Lock)      # 같은 장비에 동시에 로그인하면 인증이 실패할 수 있어 한 번에 하나씩
@@ -16,6 +23,7 @@ class SSH:
         self.store, self.host, self.user, self.pw = store, host, user, pw
         self.sh, self.prompt, self.shlock = None, None, threading.RLock()
         self.t, self.lock, self.bad_until, self.err = None, threading.Lock(), 0, ''
+        self.last, self.busy = time.time(), 0
         self.slots = threading.BoundedSemaphore(2)      # Edge는 동시 채널이 많으면 거절한다
 
     def transport(self):
@@ -50,6 +58,11 @@ class SSH:
                 time.sleep(.3 * (n + 1))
 
     def run(self, cmd, timeout=40):
+        hit('ssh'); self.busy += 1
+        try: return self._run(cmd, timeout)
+        finally: self.busy -= 1; self.last = time.time()
+
+    def _run(self, cmd, timeout):
         with self.slots:
             ch = self.channel()
             try:
@@ -65,6 +78,11 @@ class SSH:
 
     def cli(self, cmd, timeout=60):
         """NSX CLI 세션 하나를 열어 두고 명령만 이어 보낸다. 명령마다 새로 띄우면 Edge 서비스 코어를 많이 쓴다(실측)."""
+        hit('ssh'); self.busy += 1
+        try: return self._cli(cmd, timeout)
+        finally: self.busy -= 1; self.last = time.time()
+
+    def _cli(self, cmd, timeout):
         with self.shlock:
             for n in (0, 1):
                 try:
@@ -91,13 +109,20 @@ class SSH:
         return re.sub(r'\x1b\[[0-9;?]*[a-zA-Z]|\r', '', b.decode(errors='replace'))
 
     def close(self):
-        if self.t: self.t.close()
+        if self.sh:
+            try: self.sh.close()
+            except Exception: pass
+            self.sh = None
+        if self.t: self.t.close(); self.t = None
+
+    def idle(self, s): return bool(self.t) and not self.busy and time.time() - self.last > s
 
 
 def js(t):
     i = min([x for x in (t.find('['), t.find('{')) if x >= 0] or [-1])
     if i < 0: raise RuntimeError('JSON 출력 아님: ' + t.strip()[:160])
-    return json.JSONDecoder().raw_decode(t[i:])[0]
+    r = json.JSONDecoder().raw_decode(t[i:])[0]
+    return r[k] if isinstance(r, dict) and len(r) == 1 and UUID.match(k := next(iter(r))) else r      # NSX Manager 경유 CLI는 노드 UUID로 한 번 감싼다
 
 
 def num(v):
@@ -107,18 +132,21 @@ def num(v):
 class NSX:
     def __init__(self, c):
         self.b, self.auth, self.verify = 'https://' + c['manager'], (c['nsx_user'], c['nsx_pw']), bool(c.get('verify'))
-        self.s = threading.local(); self.bad = 0
+        self.s = threading.local(); self.bad = 0; self.fp = c.get('fp')
 
     def get(self, p, **kw):
         if time.time() < self.bad: raise RuntimeError('NSX 인증 실패 후 재시도 대기 중')
-        if not hasattr(self.s, 's'): self.s.s = requests.Session(); self.s.s.auth = self.auth; self.s.s.verify = self.verify
-        r = self.s.s.get(self.b + p, timeout=25, **kw)
+        if not hasattr(self.s, 's'): self.s.s = requests.Session(); self.s.s.auth = self.auth; self.s.s.verify = self.verify; self.s.s.headers['Connection'] = 'close'; self.fp and self.s.s.mount('https://', Pin(self.fp))
+        hit('api'); r = self.s.s.get(self.b + p, timeout=25, **kw)
         if r.status_code in (401, 403): self.bad = time.time() + 300
         if r.status_code != 200: raise RuntimeError('NSX API %s %s' % (r.status_code, p.split('?')[0]))
         return r.json()
 
     def req(self, m, p, **kw):
-        r = requests.request(m, self.b + p, auth=self.auth, verify=self.verify, timeout=25, **kw)
+        hit('api')
+        with requests.Session() as s:
+            if self.fp: s.mount('https://', Pin(self.fp))
+            r = s.request(m, self.b + p, auth=self.auth, verify=self.verify, timeout=25, **kw)
         if r.status_code not in (200, 201): raise RuntimeError('NSX API %s %s %s' % (r.status_code, p, r.text[:200]))
 
     def all(self, p):
@@ -134,27 +162,111 @@ class Fabric:
         self.store, self.c, self.nsx = store, c, NSX(c)
         self.conns, self.lock, self.tree_, self.idx = {}, threading.Lock(), None, {}
         self.pool, self.tops, self.perf = cf.ThreadPoolExecutor(16), {}, {}
-        self.stat = {}
+        self.cache = __import__('os').path.join(store.root, 'tree.json')
+        self.snap, self.topo_ = {}, (0, None)
+        self.stat, self.via, self.vc, self.vcinv, self.central = {}, {}, {}, {}, None
+        self.mem, self.ovc, self.hlocks, self.lazy = {}, (0, None), collections.defaultdict(threading.Lock), False      # mem: 실행할 때 받은 암호(디스크에 쓰지 않는다)
+        self.vcs = {v['id']: VC(v) for v in c.get('vcenters') or [] if not v.get('off')}
 
     def ssh(self, kind, ip):
         with self.lock:
             if (kind, ip) not in self.conns:
-                u, p = {'edge': (self.c['edge_user'], self.c['edge_pw']), 'edge2': (self.c['edge_user'], self.c['edge_pw']), 'edgeroot': ('root', self.c.get('edge_root_pw', '')), 'host': ('root', self.c.get('host_pw', ''))}[kind]
+                eu, ep = self.c.get('edge_user') or 'admin', self.c.get('edge_pw') or ''
+                if not ep and self.c.get('same_edge', True): eu, ep = self.c['nsx_user'], self.c['nsx_pw']      # 같은 암호면 NSX만 등록해도 Edge에 직접 접속한다
+                u, p = {'edge': (eu, ep), 'edge2': (eu, ep), 'edgeroot': ('root', self.c.get('edge_root_pw', '')), 'host': ('root', self.c.get('host_pw', ''))}[kind]
                 for l in (self.c.get('overrides') or '').splitlines():      # 종류 IP 암호 — 장비마다 암호가 다를 때
                     w = l.split(None, 2)
                     if len(w) == 3 and w[1] == ip and w[0] == {'edge2': 'edge'}.get(kind, kind): p = w[2]
+                m = self.mem.get((kind.replace('edge2', 'edge'), ip)) or self.mem.get((kind.replace('edge2', 'edge'), '*'))
+                if m and m[2] > time.time(): u, p = m[0], m[1]
                 if not p: raise RuntimeError('%s 암호가 설정되지 않았습니다' % kind)
                 self.conns[(kind, ip)] = SSH(self.store, ip, u, p)
             return self.conns[(kind, ip)]
 
+    def esx(self, ip):
+        m = self.mem.get(('host', ip)); p = m[1] if m and m[2] > time.time() else next((w[2] for w in (l.split(None, 2) for l in (self.c.get('overrides') or '').splitlines()) if len(w) == 3 and w[:2] == ['host', ip]), self.c.get('host_pw', ''))
+        return SSH(self.store, ip, 'root', p)
+
     def fresh(self, kind, ip):
         a = self.ssh(kind, ip); return SSH(self.store, a.host, a.user, a.pw)
 
-    def cli(self, ip, cmd, **k): return self.ssh('edge', ip).cli(cmd, **k)
+    def need(self, ids):
+        """이 대상들을 캡처하기 전에 로그인해야 하는 장비"""
+        o = {}
+        for i in ids:
+            x = self.idx.get(str(i).split('#')[0])
+            if not x: continue
+            e = x['kind'] in ('lif', 'pport'); ip = x['edge'] if e else x.get('host'); k = 'edgeroot' if e else 'host'
+            if not ip: continue
+            try: self.ssh(k, ip)
+            except RuntimeError: n = next((z['name'] for z in self.idx.values() if z['kind'] in ('edge', 'host') and z['ip'] == ip), ip); o[(k, ip)] = {'kind': k, 'ip': ip, 'name': n}
+        return list(o.values())
+
+    def unlock(self, kind, ip, user, pw):
+        """실행할 때 받은 암호로 로그인해 보고, 되면 8시간 동안 메모리에만 둔다."""
+        if not ip: raise ValueError('장비를 선택하십시오')
+        SSHT = SSH(self.store, ip, user, pw); SSHT.transport(); SSHT.close()
+        with self.lock:
+            self.mem[(kind, ip)] = (user, pw, time.time() + 8 * 3600)
+            for k in [k for k in self.conns if k[1] == ip and k[0].replace('edge2', 'edge') == kind]: self.conns.pop(k).close()
+        if kind == 'edge':
+            self.via.pop(ip, None); x = next((x for x in self.idx.values() if x['kind'] == 'edge' and x['ip'] == ip), None)
+            if x: x['via'], x['why'] = 'direct', ''
+        if kind == 'host':
+            x = next((x for x in self.idx.values() if x['kind'] == 'host' and x['ip'] == ip), None)
+            if x: self.load_host(x)
+
+    def load_host(self, x):
+        """호스트 한 대의 vNIC, uplink, DFW 필터를 SSH로 읽어 목록에 합친다."""
+        with self.hlocks[x['id']]:
+            if x.get('via') == 'ssh': return x
+            n = self._host({'name': x['name'], 'ip': x['ip'], 'node': x.get('node') or x['id'].split(':', 1)[1], 'children': []})
+            old = {c['name']: c for c in x['children'] if c['kind'] == 'vm'}
+            for c in n['children']:
+                if c['kind'] == 'vm' and c['name'] in old: o = old.pop(c['name']); c.update({k: o[k] for k in ('id', 'vc', 'mo', 'on', 'ip', 'vcpu', 'ram') if k in o})
+            x['children'] = n['children'] + list(old.values()); x['via'] = 'ssh'; x.pop('nossh', None); x.pop('lazy', None)
+            def walk(y):
+                self.idx[y['id']] = y
+                for z in y.get('children', []): walk(z)
+            walk(x); return x
+
+    def ensure(self, hostid):
+        x = self.idx.get('host:' + (hostid or ''))
+        if x and x.get('lazy'):
+            try: self.load_host(x)
+            except Exception as e: x['nossh'] = str(e); x.pop('lazy', None)
+        return x
+
+    def cli(self, ip, cmd, **k):
+        if self.via.get(ip): return self.ccli(ip, cmd, **k)
+        return self.ssh('edge', ip).cli(cmd, **k)
+
+    def cli2(self, ip, cmd): return self.ccli(ip, cmd) if self.via.get(ip) else self.ssh('edge2', ip).cli(cmd)
+
+    def ccli(self, ip, cmd, timeout=60):
+        """NSX Manager 경유 CLI — Edge 암호 없이 NSX 계정으로 Edge 명령을 실행한다(명령 하나에 수 초)."""
+        with self.lock:
+            if not self.central: self.central = SSH(self.store, self.c['manager'], self.c['nsx_user'], self.c['nsx_pw'])
+        end = time.time() + 120
+        while True:
+            o = self.central.cli('on %s exec %s' % (self.via[ip], cmd), timeout=timeout)
+            if 'Please retry the command' not in o: break
+            if time.time() > end: raise RuntimeError('NSX Manager가 원격 CLI를 준비하지 못했습니다')
+            time.sleep(3)
+        if o.lstrip().startswith('%') or re.search(r'^% ', o[:200], re.M): raise RuntimeError('NSX Manager 경유 CLI에서 지원하지 않는 명령입니다: ' + cmd)
+        return o
+
+    def route(self, ip, node):
+        """Edge마다 접속 방법을 고른다: 직접 CLI → NSX Manager 경유 CLI"""
+        self.via.pop(ip, None)
+        try: self.ssh('edge', ip).transport(); return 'direct', ''
+        except Exception as e:
+            self.via[ip] = node; return 'central', str(e)
 
     def close(self):
         for t in self.tops.values(): t.stop = True
-        for s in self.conns.values(): s.close()
+        for s in list(self.conns.values()) + ([self.central] if self.central else []): s.close()
+        for v in self.vcs.values(): v.close()
 
     def lif_name(self, u):
         return next((x['name'] for x in list(self.idx.values()) if x['kind'] == 'lif' and x['lif'] == u), u[:8])
@@ -168,52 +280,147 @@ class Fabric:
     def top(self, h):
         with self.lock:
             t = self.tops.get(h['id'])
-            if not t or t.stop: t = self.tops[h['id']] = Esxtop(SSH(self.store, h['ip'], 'root', self.c.get('host_pw', '')))
+            if not t or t.stop: t = self.tops[h['id']] = Esxtop(self.esx(h['ip']))
             return t
 
+    def reap(self, sec):
+        """쓰지 않는 연결을 끊는다 — 운영 장비에 세션과 CLI 프로세스를 남기지 않는다."""
+        for s in list(self.conns.values()) + ([self.central] if self.central else []):
+            if s.idle(sec): s.close()
+        for v in self.vcs.values():
+            if v.s and not v.busy and time.time() - v.last > sec: v.close()
+
+    def opened(self): return sum(bool(s.t and s.t.is_active()) for s in list(self.conns.values()) + ([self.central] if self.central else [])) + sum(bool(v.s) for v in self.vcs.values()) + sum(not t.stop for t in self.tops.values())
+
+    def save(self):
+        with open(self.cache + '.tmp', 'w') as h: json.dump({'tree': self.tree_, 'via': self.via, 'lazy': self.lazy}, h, ensure_ascii=False)
+        __import__('os').replace(self.cache + '.tmp', self.cache)
+
+    def restore(self):
+        """마지막으로 읽은 목록을 쓴다. 시작하거나 로그인할 때 장비에 접속하지 않는다."""
+        try: d = json.load(open(self.cache))
+        except (OSError, ValueError): return
+        if d['tree'].get('manager') != self.c['manager']: return
+        self.tree_, self.via, self.lazy, self.vc = d['tree'], d['via'], d['lazy'], d['tree'].get('vc') or {}; self.vcinv = {i: v for i, v in self.vc.items() if v.get('hosts') and i in self.vcs}; idx = {}
+        def walk(x):
+            idx[x['id']] = x
+            for y in x.get('children', []): walk(y)
+        for x in self.tree_['mgr'] + self.tree_['edges'] + self.tree_['hosts']: walk(x)
+        self.idx = idx
+
+    def topo(self):
+        """세그먼트, NAT, VS, Pool, VIF 전체. 수천 개면 무거우므로 60초 동안 다시 쓴다."""
+        with self.hlocks['topo']:
+            if time.time() - self.topo_[0] > 60:
+                import diag
+                self.topo_ = (time.time(), diag.Topo(self))
+            return self.topo_[1]
+
     def build(self):
+        t00 = time.time()
         ver = self.nsx.get('/api/v1/node')
         tn = self.nsx.all('/api/v1/transport-nodes')
         mgr = [{'id': 'mgr:' + n['id'], 'kind': 'mgr', 'name': n.get('display_name'), 'node': n['id']} for n in self.nsx.all('/api/v1/cluster/nodes')
                if n.get('manager_role')]
+        self.lazy = sum((n.get('node_deployment_info') or {}).get('resource_type') == 'HostNode' for n in tn) > 16      # 호스트가 많으면 필요한 호스트만 접속한다
         def one(n):
             d = n.get('node_deployment_info') or {}; ip = (d.get('ip_addresses') or [''])[0]
             base = {'name': n['display_name'], 'ip': ip, 'node': n['id'], 'children': []}
             try:
-                return self._edge(base) if d.get('resource_type') == 'EdgeNode' else self._host(base) if d.get('resource_type') == 'HostNode' else None
+                if d.get('resource_type') == 'EdgeNode':
+                    base['via'], base['why'] = self.route(ip, n['id']); return self._edge(base)
+                if d.get('resource_type') != 'HostNode': return None
+                try:
+                    if not self.c.get('host_pw') and not any(l.split(None, 2)[:2] == ['host', ip] for l in (self.c.get('overrides') or '').splitlines()): raise RuntimeError('ESX 계정이 등록되지 않았습니다')
+                    if self.lazy: base.update(id='host:' + n['id'], kind='host', lazy=True, via='vc'); return base
+                    h = self._host(dict(base, children=[])); h['via'] = 'ssh'; return h
+                except Exception as e: base.update(id='host:' + n['id'], kind='host', nossh=str(e), via='vc'); return base
             except Exception as e:
                 base.update(id='x:' + n['id'], kind='edge' if d.get('resource_type') == 'EdgeNode' else 'host', error=str(e)); return base
-        nodes = [x for x in self.pool.map(one, tn) if x]
-        self.tree_ = {'version': ver.get('product_version'), 'manager': self.c['manager'], 'mgr': mgr, 'edges': [x for x in nodes if x['kind'] == 'edge'], 'hosts': [x for x in nodes if x['kind'] == 'host'], 't': time.time()}
+        nodes = [x for x in self.pool.map(one, tn) if x]; nodes += self.merge_vc([x for x in nodes if x['kind'] == 'host'])
+        self.tree_ = {'version': ver.get('product_version'), 'manager': self.c['manager'], 'mgr': mgr, 'edges': [x for x in nodes if x['kind'] == 'edge'], 'hosts': [x for x in nodes if x['kind'] == 'host'], 't': time.time(), 'cost': round(time.time() - t00, 1), 'vc': self.vc}
         idx = {}
         def walk(x):
             idx[x['id']] = x
             for y in x.get('children', []): walk(y)
         for x in mgr + nodes: walk(x)
-        self.idx = idx
+        self.idx = idx; self.save()
         return self.tree_
+
+    def merge_vc(self, hosts):
+        """vCenter 목록을 합친다. SSH로 읽은 VM에는 식별자를 붙이고, 없는 VM(꺼진 VM 포함)과 NSX에 준비되지 않은 호스트를 더한다."""
+        extra, self.vc, self.vcinv = [], {}, {}; byk = {}
+        for x in hosts: byk[x['ip']] = byk[x['name'].lower()] = x
+        for i, v in self.vcs.items():
+            try: inv = v.inventory()
+            except Exception as e: self.vc[i] = {'name': v.c['addr'], 'error': str(e)}; continue
+            self.vcinv[i] = inv; self.vc[i] = dict(inv, name=v.c['addr'], ver=v.ver, build=v.build); by = {}
+            for m in inv['vms']: by.setdefault(m['host'], []).append(m)
+            for h in inv['hosts']:
+                x = next((byk[k] for k in h['ips'] + [h['name'].lower()] if k in byk), None)
+                if not x: x = {'id': 'vch:%s:%s' % (i, h['mo']), 'kind': 'host', 'name': h['name'], 'ip': (h['ips'] or [''])[0], 'children': [], 'nossh': 'NSX에 준비되지 않은 호스트', 'via': 'vc', 'nonsx': True}; extra.append(x)
+                if h['state'] != 'connected': x['down'] = h['state']
+                x.update(vc=i, mo=h['mo'], cluster=h['cluster'], cpu=h['cpu'], mem=h['mem'], cores=h['cores'], ram=h['ram'], mm=h['mm'], version=h['ver'])
+                have = {c['name']: c for c in x['children'] if c['kind'] == 'vm'}
+                for m in by.get(h['mo'], []):
+                    c = have.get(m['name'])
+                    if not c: c = {'id': 'vm:%s:%s' % (x['id'].split(':', 1)[1], m['mo']), 'kind': 'vm', 'name': m['name'], 'children': []}; x['children'].append(c)
+                    c.update(vc=i, mo=m['mo'], on=m['on'], ip=m['ip'], vcpu=m['vcpu'], ram=m['ram'])
+        return extra
+
+    def vcsample(self, x):
+        p = self.vcs[x['vc']].perf('VirtualMachine' if x['kind'] == 'vm' else 'HostSystem', [x['mo']], VMC).get(x['mo'])
+        if not p or not any(k != '_t' and v for k, v in p.items()): raise RuntimeError('vCenter에 실시간 값이 없습니다(꺼진 VM이거나 막 켜진 상태)')
+        g = lambda k: (p.get(k) or [0])[-1]; n = x.get('vcpu') or x.get('cores') or 1
+        r = {'CPU 사용 %': g('cpu.usage.average') / 100, '메모리 사용 %': g('mem.usage.average') / 100, '수신 Mbps': g('net.received.average') * 8 / 1000, '송신 Mbps': g('net.transmitted.average') * 8 / 1000, '수신 드롭 패킷': g('net.droppedRx.summation') / 20, '송신 드롭 패킷': g('net.droppedTx.summation') / 20, '디스크 지연 ms': g('disk.maxTotalLatency.latest')}
+        if x['kind'] == 'vm': r['CPU Ready/vCPU %'] = g('cpu.ready.summation') / 200 / n
+        return r
+
+    def overview(self):
+        """대시보드용 — 가벼운 값만. vCenter 실시간 최근 5분과 상위 VM."""
+        if time.time() - self.ovc[0] < 15: return self.ovc[1]
+        bymo = {(z.get('vc'), z.get('mo')): z for z in list(self.idx.values()) if z.get('mo')}
+        o = {'hosts': [], 'top': [], 'series': {}, 'vc': {k: {a: v.get(a) for a in ('name', 'ver', 'build', 'error', 'ds')} for k, v in self.vc.items()}}
+        for i, inv in self.vcinv.items():
+            v = self.vcs[i]; on = [m for m in inv['vms'] if m['on']]; hm = [h['mo'] for h in inv['hosts'] if h['state'] == 'connected']
+            hp = v.perf('HostSystem', hm, ('cpu.usage.average', 'mem.usage.average', 'net.received.average', 'net.transmitted.average'), 15); vp = v.perf('VirtualMachine', [m['mo'] for m in on], ('cpu.usage.average', 'cpu.ready.summation', 'net.received.average', 'net.transmitted.average'), 1)
+            for h in inv['hosts']:
+                p = hp.get(h['mo'], {}); x = bymo.get((i, h['mo']), {}); L = lambda k, s: [round(z * s, 2) for z in p.get(k, [])]
+                o['hosts'].append({'id': x.get('id', ''), 'name': h['name'], 'cluster': h['cluster'], 'state': h['state'], 'mm': h['mm'], 'cpu': L('cpu.usage.average', .01), 'mem': L('mem.usage.average', .01), 'rx': L('net.received.average', .008), 'tx': L('net.transmitted.average', .008), 'nsx': not x.get('nonsx'), 'via': x.get('via', ''), 'vms': sum(m['host'] == h['mo'] and m['on'] for m in inv['vms']), 'cores': h['cores'], 'ram': h['ram']})
+            for m in on:
+                p = vp.get(m['mo'], {}); g = lambda k: (p.get(k) or [0])[-1]
+                x = bymo.get((i, m['mo']), {})
+                o['top'].append({'id': x.get('id', ''), 'name': m['name'], 'cpu': round(g('cpu.usage.average') / 100, 1), 'rdy': round(g('cpu.ready.summation') / 200 / max(1, m['vcpu']), 2), 'net': round((g('net.received.average') + g('net.transmitted.average')) * .008, 2)})
+        o['nvm'] = len(o['top']); T = o['top']; o['top'] = list({x['name'] + x['id']: x for k in ('cpu', 'rdy', 'net') for x in sorted(T, key=lambda z: -z[k])[:20]}.values()); self.ovc = (time.time(), o)
+        return o
 
     def _edge(self, b):
         ip = b['ip']; b.update(id='edge:' + b['node'], kind='edge')
         m = re.search(r'Version\s+([0-9.]+)', self.cli(ip, 'get version')); b['version'] = m.group(1) if m else '?'
         for p in js(self.cli(ip, 'get physical-ports | json')):
             if NAME.match(p.get('name', '')): b['children'].append({'id': 'pport:%s:%s' % (b['node'], p['name']), 'kind': 'pport', 'name': p['name'], 'edge': ip, 'lif': p['name'], 'ver': b['version']})
-        fw = {f['ifuuid'] for f in js(self.cli(ip, 'get firewall interfaces | json'))}
-        for sr in re.findall(r'^([0-9a-f-]{36})\s+\d+\s+\d+\s+(\S+)\s+(SERVICE_ROUTER\S+)', self.cli(ip, 'get logical-routers'), re.M):
-            m = re.search(r'^\s*state\s*:\s*(\S+)', self.cli(ip, 'get logical-router %s high-availability status' % sr[0]), re.M)
-            r = {'id': 'sr:%s:%s' % (b['node'], sr[0]), 'kind': 'sr', 'name': sr[1], 'rtype': 'T0' if 'TIER0' in sr[2] else 'T1', 'sr': sr[0], 'edge': ip, 'ha': m.group(1) if m else '?', 'children': []}
-            for k, v in js(self.cli(ip, 'get logical-router %s interfaces | json' % sr[0])).items():
-                for p in v.get('ports', []):
-                    if p.get('ptype') in ('cpu', 'blackhole', 'loopback') or not p.get('name') or not UUID.match(p.get('ifuuid', '')): continue
-                    r['children'].append({'id': 'lif:%s:%s' % (b['node'], p['ifuuid']), 'kind': 'lif', 'name': p['name'], 'ptype': p['ptype'], 'router': v.get('name', k), 'ip': (p.get('ipns') or p.get('ips') or [''])[0] if isinstance(p.get('ipns') or p.get('ips') or [''], list) else '',
-                                          'edge': ip, 'lif': p['ifuuid'], 'sr': sr[0], 'ha': r['ha'], 'gfw': p['ifuuid'] in fw, 'ver': b['version'], 'edge_name': b['name']})
-            b['children'].append(r)
-        seen = re.split(r'(?m)^Load Balancer\s*$', self.cli(ip, 'get load-balancers'))
-        for blk in seen:
-            u = re.search(r'^UUID\s*:\s*([0-9a-f-]{36})', blk, re.M); n = re.search(r'Display Name\s*:\s*(.*\S)', blk)
-            if u and UUID.match(u.group(1)):
-                srid = re.search(r'Service Router Id\s*:\s*(\S+)', blk); ha = next((x['ha'] for x in b['children'] if x['kind'] == 'sr' and srid and x['id'].endswith(srid.group(1))), '?')
-                b['children'].append({'id': 'lb:%s:%s' % (b['node'], u.group(1)), 'kind': 'lb', 'name': n.group(1) if n else u.group(1), 'edge': ip, 'lb': u.group(1), 'ha': ha})
+        # T1 · 세그먼트 · LB 수와 관계없이 명령 네 개로 읽는다(라우터마다 명령을 실행하면 수백 개 환경에서 쓸 수 없다)
+        fw = {f['ifuuid'] for f in js(self.cli(ip, 'get firewall interfaces | json', timeout=180))}
+        lr = js(self.cli(ip, 'get logical-routers | json', timeout=180)); lr = lr if isinstance(lr, list) else [lr]; by, sr = {}, {}
+        for r in lr:
+            if not str(r.get('type', '')).startswith('SERVICE_ROUTER'): continue
+            r['ha'] = 'Active' if str(r.get('ha_resource_bits', '0')).strip('0') else 'Standby'      # rank는 노드 순위라 상태가 아니다(실측)
+            sr[r['uuid']] = r; by[str(r.get('vrf'))] = r['uuid']
+        own = {u: u for u in sr}                     # DR은 peer_vrf가 가리키는 SR에 속한다
+        for r in lr:
+            if str(r.get('type', '')).startswith('DISTRIBUTED_ROUTER'): own[r['uuid']] = by.get(str(r.get('peer_vrf')))
+        nm = {r['uuid']: r.get('name', '') for r in lr}; ports = {}
+        for p in js(self.cli(ip, 'get logical-router interfaces | json', timeout=240)):
+            s = own.get(p.get('lrouter'))
+            if not s or p.get('ptype') in ('cpu', 'blackhole', 'loopback') or not p.get('name') or not UUID.match(p.get('ifuuid', '')): continue
+            a = p.get('ipns') or p.get('ips') or ['']; r = sr[s]
+            ports.setdefault(s, []).append({'id': 'lif:%s:%s' % (b['node'], p['ifuuid']), 'kind': 'lif', 'name': p['name'], 'ptype': p['ptype'], 'router': nm.get(p['lrouter'], ''), 'ip': a[0] if isinstance(a, list) else '', 'edge': ip, 'lif': p['ifuuid'], 'sr': s, 'ha': r['ha'], 'gfw': p['ifuuid'] in fw, 'ver': b['version'], 'edge_name': b['name']})
+        for u, r in sorted(sr.items(), key=lambda z: ('TIER0' not in z[1]['type'], z[1].get('name', ''))):
+            b['children'].append({'id': 'sr:%s:%s' % (b['node'], u), 'kind': 'sr', 'name': r.get('name', u), 'rtype': 'T0' if 'TIER0' in r['type'] else 'T1', 'sr': u, 'edge': ip, 'ha': r['ha'], 'children': ports.get(u, [])})
+        o = self.cli(ip, 'get load-balancers | json', timeout=120)
+        for l in (js(o) if '[' in o or '{' in o else []):
+            d = l.get('id') if isinstance(l.get('id'), dict) else {}; h = '%016x%016x' % (int(d.get('left', 0)), int(d.get('right', 0))); l['uuid'] = l.get('uuid') or '-'.join((h[:8], h[8:12], h[12:16], h[16:20], h[20:]))
+            if UUID.match(str(l['uuid'])) and (d or l.get('uuid')): b['children'].append({'id': 'lb:%s:%s' % (b['node'], l['uuid']), 'kind': 'lb', 'name': l.get('display_name') or l['uuid'], 'edge': ip, 'lb': l['uuid'], 'ha': sr.get((l.get('applied_to') or {}).get('service_router_id'), {}).get('ha', '?'), 'size': l.get('size', ''), 'nvs': len(l['virtual_server_id']) if isinstance(l.get('virtual_server_id'), list) else 1 if l.get('virtual_server_id') else 0})
         return b
 
     def _host(self, b):
@@ -240,6 +447,7 @@ class Fabric:
     # ── 실시간 값: 누적 카운터는 그대로 돌려주고 초당 값은 호출한 쪽에서 계산
     def sample(self, x):
         k, g, c = x['kind'], {}, {}       # g=현재값, c=누적값
+        if k in ('vm', 'host') and x.get('mo'): return self.vcsample(x), c
         if k == 'mgr':
             s = self.nsx.get('/api/v1/cluster/nodes/%s/status' % x['node']).get('system_status') or {}
             g['CPU load(1분)/코어 %'] = round(100 * s['load_average'][0] / s['cpu_cores'], 1) if s.get('cpu_cores') else 0
@@ -248,7 +456,7 @@ class Fabric:
                 if f.get('total') and f.get('mount', '').startswith('/') and f['total'] > 1 << 20: g['디스크 %s %%' % f['mount']] = round(100 * f['used'] / f['total'], 1)
         elif k == 'edge':
             # cpu stats와 NSX API의 코어 값은 약 1분 늦게 바뀌므로 쓰지 않는다(실측). Datapath는 perfstats, 나머지는 /proc/stat 차이
-            pc = self.perf.get(x['ip'], (0, '')); live = self.ssh('edge2', x['ip'])
+            pc = self.perf.get(x['ip'], (0, '')); live = lambda c: self.cli2(x['ip'], c)
             # 코어 값은 앞 조회부터 지금까지의 평균(조회 명령이 도는 1초만 재면 그 명령의 부하가 100%로 보인다)
             P, mem, old = None, {}, self.stat.get(x['ip'])
             if self.c.get('edge_root_pw'):
@@ -259,9 +467,9 @@ class Fabric:
                     P = [old[1] if fresh else H[0], H[-1]]; mem = dict(re.findall(r'Mem(Total|Available):\s+(\d+)', o))
                     if not old or time.time() - old[0] > 1: self.stat[x['ip']] = (time.time(), H[-1])
                 except Exception: P = None      # root 접속이 안 되면 이 항목만 빠진다
-            f = self.pool.submit(live.cli, 'get firewall interfaces | json')
+            f = self.pool.submit(live, 'get firewall interfaces | json')
             dp = set()
-            if time.time() - pc[0] > 9.5: pc = self.perf[x['ip']] = (time.time(), live.cli('get dataplane perfstats 1'))      # Edge 서비스 코어를 많이 써서 10초에 한 번만
+            if time.time() - pc[0] > 9.5: pc = self.perf[x['ip']] = (time.time(), live('get dataplane perfstats 1'))      # Edge 서비스 코어를 많이 써서 10초에 한 번만
             for q in next((w['CpuStats'] for w in js(pc[1]) if 'CpuStats' in w), []):
                 if not re.match(r'\d', str(q.get('usage'))): continue
                 dp.add(str(q['core'])); g['코어 %s %%' % q['core']] = num(q['usage']); g['slowpath 코어 %s pps' % q['core']] = num(q.get('slowpath'))
@@ -271,7 +479,7 @@ class Fabric:
             if mem.get('Total') and mem.get('Available'): g['메모리 사용 %'] = round(100 * (1 - int(mem['Available']) / int(mem['Total'])), 1)
             for p in x['children']:
                 if p['kind'] != 'pport': continue
-                st, n = js(live.cli('get physical-port %s stats | json' % p['lif'])), p['lif']; q = st.get('queues') or []
+                st, n = js(live('get physical-port %s stats | json' % p['lif'])), p['lif']; q = st.get('queues') or []
                 c['b:%s 수신 Mbps' % n] = sum(w.get('rx_bytes', 0) for w in q); c['b:%s 송신 Mbps' % n] = sum(w.get('tx_bytes', 0) for w in q)
                 c['r:%s 수신 pps' % n] = sum(w.get('rx_packets', 0) for w in q); c['r:%s 송신 pps' % n] = sum(w.get('tx_packets', 0) for w in q)
                 c['r:%s 드롭 pps' % n] = sum(w.get('rx_errors', 0) + w.get('tx_drops', 0) for w in q) + num(st.get('rx_misses', 0)) + num(st.get('rx_nombufs', 0))
@@ -286,8 +494,8 @@ class Fabric:
                 c['drop'] = c.get('drop', 0) + q.get('rx_errors', 0) + q.get('tx_drops', 0)
             for z in ('rx_misses', 'rx_nombufs'): c['drop'] = c.get('drop', 0) + num(p.get(z, 0))
         elif k == 'lif':
-            for v in js(self.cli(x['edge'], 'get logical-router %s interfaces | json' % x['sr'])).values():
-                for p in v.get('ports', []):
+            for p in (js(self.cli(x['edge'], 'get logical-router interface %s stats | json' % x['lif'])),):
+                if True:
                     if p.get('ifuuid') == x['lif']:
                         for z, n in p['stats'].items():
                             if z in ('rx_bytes', 'tx_bytes'): c[z] = n

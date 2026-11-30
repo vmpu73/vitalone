@@ -1,29 +1,33 @@
-import asyncio, datetime, io, ipaddress, json, os, ssl, subprocess, sys, time, zipfile
+import asyncio, calendar, datetime, io, ipaddress, json, os, re, secrets, ssl, subprocess, sys, time, zipfile
 from aiohttp import web, WSMsgType
 sys.path.insert(0, os.path.dirname(__file__))
 from store import Store, ROLES
-from devices import Fabric
+from devices import Fabric, STAT
+from vsphere import VC, peer
 from capture import Captures
-import diag, inspect_
+import diag, inspect_, pkt, tempfile
 
+T0 = time.time()
 ROOT = os.environ.get('NT_DATA', os.path.join(os.path.dirname(__file__), '..', 'data'))
 STATIC = os.path.join(os.path.dirname(__file__), '..', 'static')
 try: VER = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'VERSION')).read().strip()
 except OSError: VER = '?'
 S = Store(os.path.abspath(ROOT)); FAB = None
 C = Captures(S, lambda: FAB)
-KEYS = ('manager', 'nsx_user', 'nsx_pw', 'verify', 'edge_user', 'edge_pw', 'edge_root_pw', 'host_pw', 'overrides')
+KEYS = ('manager', 'nsx_user', 'nsx_pw', 'verify', 'same_edge', 'name', 'desc', 'fp', 'edge_user', 'edge_pw', 'edge_root_pw', 'host_pw', 'overrides')
 SECRET = ('nsx_pw', 'edge_pw', 'edge_root_pw', 'host_pw', 'overrides')
 
 
 def load():
     global FAB
     old, c = FAB, S.get('target'); FAB = Fabric(S, c) if c else None
+    if FAB: FAB.restore()
     if old: old.close()
 
 
 def off(f, *a): return asyncio.get_running_loop().run_in_executor(None, f, *a)
-def J(x, status=200): return web.json_response(x, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+def J(x, status=200):
+    r = web.json_response(x, status=status, dumps=lambda o: json.dumps(o, ensure_ascii=False)); r.enable_compression(); return r      # 수천 개 목록도 수백 KB로 보낸다
 
 
 def need(role):
@@ -32,6 +36,7 @@ def need(role):
             u = S.who(r.cookies.get('nt', ''))
             if not u: return J({'error': '로그인이 필요합니다'}, 401)
             if ROLES[u['role']] < ROLES[role]: return J({'error': '권한이 없습니다'}, 403)
+            if u.get('must') and f.__name__ not in ('me',): return J({'error': '먼저 암호를 변경해야 합니다'}, 403)
             r['u'] = u; return await f(r)
         return w
     return deco
@@ -55,7 +60,7 @@ async def guard(request, handler):
 
 async def login(r):
     b = await r.json(); t = await off(S.login, b['name'], b['pw'], r.remote); S.audit(b['name'], 'login', ip=r.remote)
-    x = J({'ok': 1}); x.set_cookie('nt', t, httponly=True, secure=True, samesite='Strict', max_age=8 * 3600); return x
+    x = J({'ok': 1}); x.set_cookie('nt', t, httponly=True, secure=True, samesite='Strict', max_age=sett()['session_h'] * 3600); return x
 
 
 async def logout(r):
@@ -63,7 +68,7 @@ async def logout(r):
 
 
 @need('viewer')
-async def me(r): return J({'name': r['u']['name'], 'role': r['u']['role'], 'ready': bool(FAB), 'version': VER})
+async def me(r): return J({'name': r['u']['name'], 'role': r['u']['role'], 'ready': bool(FAB), 'must': bool(r['u'].get('must')), 'version': VER})
 
 
 def fab():
@@ -74,6 +79,7 @@ def fab():
 @need('viewer')
 async def tree(r):
     f = fab()
+    if not f.tree_ and r.query.get('cached'): return J({'none': 1})
     if not f.tree_ or (r.query.get('refresh') and time.time() - f.tree_['t'] > 5):
         async with r.app['tlock']:
             await off(f.build)
@@ -166,7 +172,9 @@ async def hostkeys(r):
 async def password(r):
     u = S.who(r.cookies.get('nt', ''))
     if not u: return J({'error': '로그인이 필요합니다'}, 401)
-    b = await r.json(); S.sessions.pop(await off(S.login, u['name'], b['old'], r.remote), None); await off(S.set_user, u['name'], b['new'], u['role']); S.audit(u['name'], 'password'); return J({'ok': 1})
+    b = await r.json(); S.sessions.pop(await off(S.login, u['name'], b['old'], r.remote), None)
+    if b['old'] == b['new']: raise ValueError('새 암호가 현재 암호와 같습니다')
+    await off(S.set_user, u['name'], b['new'], u['role']); S.audit(u['name'], 'password'); return J({'ok': 1})
 
 
 async def topper(i):
@@ -243,7 +251,7 @@ async def live(r):
 
 @need('operator')
 async def cap_start(r):
-    b = await r.json(); return J({'id': await off(C.start, r['u']['name'], b['points'], b.get('expr', ''), b.get('secs', 15))})
+    b = await r.json(); return J({'id': await off(C.start, r['u']['name'], b['points'], b.get('expr', ''), b.get('secs', 15), b.get('snap', 256))})
 
 
 @need('viewer')
@@ -301,32 +309,497 @@ async def cap_zip(r):
 
 @need('admin')
 async def conf_get(r):
-    c = S.get('target') or {}; return J(dict({k: ('' if k in SECRET else c.get(k, '')) for k in KEYS}, saved=[k for k in SECRET if c.get(k)]))
+    c = S.get('target') or {}; return J(dict({k: ('' if k in SECRET else c.get(k, '')) for k in KEYS}, same_edge=c.get('same_edge', True), saved=[k for k in SECRET if c.get(k)], vcenters=[{k: v.get(k) for k in ('id', 'addr', 'user', 'verify', 'name', 'desc', 'off', 'fp')} for v in c.get('vcenters') or []]))
+
+
+def okaddr(a): return bool(a) and all(ch.isalnum() or ch in '.-' for ch in a)
+
+
+def commit(r, c, what):
+    if C.run: raise ValueError('캡처가 끝난 뒤 바꿀 수 있습니다')
+    p = os.path.join(S.root, 'tree.json')
+    if os.path.exists(p): os.unlink(p)
+    S.put('target', c); load(); S.audit(r['u']['name'], 'source.' + what, manager=c.get('manager', ''))
 
 
 @need('admin')
 async def conf_put(r):
+    """NSX와 장비 계정. 보낸 항목만 바꾸고, 암호를 비우면 저장된 값을 쓴다."""
     b, old = await r.json(), S.get('target') or {}
-    c = {k: (b.get(k) or (old.get(k, '') if k in SECRET else '')) for k in KEYS}
-    if not c['manager'] or not all(ch.isalnum() or ch in '.-' for ch in c['manager']): raise ValueError('NSX Manager 주소를 확인하십시오')
-    if c['manager'] != old.get('manager') and not b.get('nsx_pw'): raise ValueError('Manager 주소를 바꾸면 암호를 다시 넣어야 합니다')
-    for n, l in enumerate(c['overrides'].splitlines(), 1):
+    c = dict(old); c.update({k: b[k] for k in KEYS if k in b and (b[k] or k not in SECRET)})
+    for k in b.get('clear') or []:
+        if k in ('edge_pw', 'edge_root_pw', 'host_pw', 'overrides'): c[k] = ''
+    if not okaddr(c.get('manager')): raise ValueError('NSX Manager 주소를 확인하십시오')
+    if c['manager'] != old.get('manager') and not b.get('nsx_pw'): raise ValueError('Manager 주소를 바꾸면 암호를 다시 입력해야 합니다')
+    for n, l in enumerate((c.get('overrides') or '').splitlines(), 1):
         w = l.split(None, 2)
         try: ipaddress.ip_address(w[1]); good = len(w) == 3 and w[0] in ('edge', 'edgeroot', 'host')
         except (ValueError, IndexError): good = False
         if l.strip() and not good: raise ValueError('장비별 암호 %d번째 줄의 형식이 맞지 않습니다(종류 IP 암호)' % n)
     if C.run: raise ValueError('캡처가 끝난 뒤 바꿀 수 있습니다')
-    t = Fabric(S, c)
-    await off(t.nsx.get, '/api/v1/node'); t.close(); S.put('target', c); load(); S.audit(r['u']['name'], 'config', manager=c['manager']); return J({'ok': 1})
+    f = Fabric(S, c)
+    try: v = await off(f.nsx.get, '/api/v1/node')
+    finally: f.close()
+    commit(r, c, 'nsx'); return J({'ok': 1, 'version': v.get('product_version')})
+
+
+@need('admin')
+async def validate(r):
+    """저장하지 않고 연결만 확인한다. 인증서를 함께 돌려주어 사람이 확인하게 한다."""
+    b, c = await r.json(), S.get('target') or {}; a = b.get('addr')
+    if not okaddr(a) or not b.get('user'): raise ValueError('주소와 계정을 확인하십시오')
+    cert = await off(peer, a); v = next((x for x in c.get('vcenters') or [] if x['id'] == b.get('id')), None)
+    if b.get('type') == 'vcenter':
+        pw = b.get('pw') or (v['pw'] if v and v['addr'] == a and v['user'] == b['user'] else '')
+        if not pw: raise ValueError('암호를 입력하십시오')
+        x = VC({'addr': a, 'user': b['user'], 'pw': pw, 'verify': b.get('verify')}); await off(x.login); i = await off(x.inventory); await off(x.close); return J({'cert': cert, 'name': x.name, 'found': '호스트 %d, VM %d, 데이터스토어 %d' % (len(i['hosts']), len(i['vms']), len(i['ds']))})
+    pw = b.get('pw') or (c.get('nsx_pw') if c.get('manager') == a and c.get('nsx_user') == b['user'] else '')
+    if not pw: raise ValueError('암호를 입력하십시오')
+    f = Fabric(S, {'manager': a, 'nsx_user': b['user'], 'nsx_pw': pw, 'verify': b.get('verify')})
+    try: n = await off(f.nsx.get, '/api/v1/node'); t = await off(f.nsx.all, '/api/v1/transport-nodes')
+    except RuntimeError as e: raise ValueError('계정 또는 암호가 맞지 않습니다' if ' 401 ' in str(e) or ' 403 ' in str(e) else str(e))
+    finally: f.close()
+    k = [(x.get('node_deployment_info') or {}).get('resource_type') for x in t]; return J({'cert': cert, 'name': 'NSX ' + str(n.get('product_version')), 'found': 'Edge %d, 호스트 %d' % (k.count('EdgeNode'), k.count('HostNode'))})
+
+
+@need('admin')
+async def vc_put(r):
+    b, c = await r.json(), dict(S.get('target') or {}); L = [dict(v) for v in c.get('vcenters') or []]
+    if not c.get('manager'): raise ValueError('NSX Manager를 먼저 등록하십시오')
+    v = next((x for x in L if x['id'] == b.get('id')), None)
+    if 'off' in b and v and 'addr' not in b: v['off'] = bool(b['off'])
+    elif b.get('delete'): L = [x for x in L if x['id'] != b.get('id')]
+    else:
+        if not okaddr(b.get('addr')) or not b.get('user'): raise ValueError('vCenter 주소와 계정을 확인하십시오')
+        if not b.get('pw') and (not v or v['addr'] != b['addr']): raise ValueError('암호를 입력하십시오')
+        n = {'id': v['id'] if v else secrets.token_hex(4), 'addr': b['addr'], 'user': b['user'], 'pw': b.get('pw') or v['pw'], 'verify': bool(b.get('verify')), 'name': str(b.get('name') or b['addr'])[:80], 'desc': str(b.get('desc') or '')[:300], 'fp': b.get('fp') or '', 'off': bool(v and v.get('off'))}
+        if any(x['addr'] == n['addr'] and x['id'] != n['id'] for x in L): raise ValueError('이미 등록된 vCenter입니다')
+        x = VC(n); await off(x.login); await off(x.close); L = [y for y in L if y['id'] != n['id']] + [n]
+    c['vcenters'] = L; commit(r, c, 'vcenter'); return J({'ok': 1})
+
+
+@need('operator')
+async def unlock(r):
+    b = await r.json(); f = await ready(); k = b.get('kind'); ips = {x['ip'] for x in f.tree_['edges' if k in ('edge', 'edgeroot') else 'hosts']}
+    if k not in ('edge', 'edgeroot', 'host') or b.get('ip') not in ips or not b.get('pw'): raise ValueError('장비와 암호를 확인하십시오')
+    u = (b.get('user') or 'admin') if k == 'edge' else 'root'
+    try: await off(f.unlock, k, b['ip'], u, b['pw'])
+    except Exception as e: raise ValueError('로그인하지 못했습니다: %s' % e)
+    S.audit(r['u']['name'], 'unlock', kind=k, ip=b['ip']); return J({'ok': 1})
+
+
+@need('viewer')
+async def edgecores(r):
+    x = target(r)
+    if x['kind'] != 'edge' or x.get('error'): raise ValueError('Edge를 선택하십시오')
+    return J(await off(inspect_.cores, fab(), x))
+
+
+@need('viewer')
+async def iplist(r):
+    """자동 완성용 — NSX가 아는 VM IP, VIP, DNAT 공개 IP"""
+    f = await ready()
+    if not r.query.get('run'): return J(cached('ips') or [{'v': x['ip'], 't': x['name'] + '  ' + x['ip'], 's': 'VM'} for x in list(f.idx.values()) if x['kind'] == 'vm' and x.get('ip') and ':' not in x['ip']])
+    def go():
+        T = f.topo(); vm = T.vm; o = []
+        for v in T.vif:
+            m = vm.get(v['owner_vm_id'], {})
+            for y in v.get('ip_address_info', []): o += [{'v': i, 't': m.get('display_name', '') + '  ' + i, 's': 'VM · ' + (m.get('source') or {}).get('target_display_name', '')} for i in y.get('ip_addresses', []) if ':' not in i]
+        for v in T.vs: o.append({'v': v['ip_address'], 't': v['display_name'] + '  ' + v['ip_address'], 's': 'VIP · 포트 ' + ','.join(v.get('ports', [])) + ('' if v.get('enabled', True) else ' · 꺼짐'), 'p': (v.get('ports') or [''])[0]})
+        for n in T.nat:
+            if n.get('destination_network') and n.get('action') in ('DNAT', 'REFLEXIVE'): o.append({'v': n['destination_network'].split('/')[0], 't': n['display_name'] + '  ' + n['destination_network'], 's': '공개 IP → ' + str(n.get('translated_network'))})
+        seen = set(); return cached('ips', [x for x in o if not ((x['v'], x['t']) in seen or seen.add((x['v'], x['t'])))])
+    return J(await off(go))
+
+
+@need('operator')
+async def capneed(r): b = await r.json(); return J((await ready()).need(b.get('ids') or []))
+
+
+def pkfile(r):
+    d = cap(r); n = r.match_info['n']
+    if d['state'] == 'running': raise ValueError('캡처가 끝난 뒤 분석할 수 있습니다')
+    fs = [(i, C.path(d['id'], i)) for i in range(len(d['points'])) if os.path.exists(C.path(d['id'], i)) and os.path.getsize(C.path(d['id'], i)) > 24]
+    if n == 'all':
+        if not fs: raise ValueError('패킷이 없습니다')
+        return fs, [p['name'] for p in d['points']]
+    p = C.path(d['id'], point(r))
+    if not os.path.exists(p): raise ValueError('파일이 없습니다')
+    return p, None
+
+
+@need('operator')
+async def pk(r):
+    w, q = r.match_info['w'], dict(r.query); p, names = await off(pkfile, r)
+    if w == 'list': return J(await off(pkt.lst, p, q))
+    if w == 'stats': return J(await off(pkt.mstats, p, names, q['k'], q.get('f', '')) if names else await off(pkt.stats, p, q['k'], q.get('f', '')))
+    if names: p = next((x for i, x in p if str(i) == q.get('pt')), None)
+    if not p: raise ValueError('없는 지점입니다')
+    if w == 'detail': return J(await off(pkt.detail, p, q['no']))
+    if w == 'follow': S.audit(r['u']['name'], 'packet.follow', id=r.match_info['cid']); return J(await off(pkt.follow, p, q.get('p', 'tcp'), q['s']))
+    raise ValueError('없는 기능입니다')
+
+
+@need('operator')
+async def pk_up(r):
+    """PC에 있는 pcap을 올려 분석한다."""
+    name = ''.join(c for c in r.query.get('name', 'capture.pcap') if c.isalnum() or c in '.-_ ()')[:80] or 'capture.pcap'
+    fd, tmp = tempfile.mkstemp(dir=C.dir); n = 0
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            async for b in r.content.iter_chunked(1 << 18):
+                n += len(b)
+                if n > 200 << 20: raise ValueError('200 MB까지 올릴 수 있습니다')
+                f.write(b)
+        h = open(tmp, 'rb').read(4)
+        if h not in (b'\xd4\xc3\xb2\xa1', b'\xa1\xb2\xc3\xd4', b'\x4d\x3c\xb2\xa1', b'\xa1\xb2\x3c\x4d', b'\x0a\x0d\x0d\x0a'): raise ValueError('pcap 또는 pcapng 파일이 아닙니다')
+        return J({'id': await off(C.add_file, r['u']['name'], name, tmp)})
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+
+
+SDEF = {'banner': '', 'session_h': 8, 'pw_min': 10, 'lock_n': 5, 'lock_min': 5, 'keep': 200, 'cap_secs': 15, 'cap_snap': 256, 'auto': 0, 'refresh_min': 30, 'idle_s': 60, 'live_min': 10}
+SLIM = {'session_h': (1, 24), 'pw_min': (10, 64), 'lock_n': (3, 10), 'lock_min': (1, 60), 'keep': (10, 1000), 'cap_secs': (1, 300), 'refresh_min': (5, 240), 'auto': (0, 1), 'idle_s': (15, 600), 'live_min': (1, 120)}
+
+
+def sett(): return dict(SDEF, **(S.get('settings') or {}))
+
+
+@need('viewer')
+async def set_get(r): return J(sett())
+
+
+@need('admin')
+async def set_put(r):
+    b, c = await r.json(), sett()
+    for k, (lo, hi) in SLIM.items():
+        if k in b:
+            v = int(b[k])
+            if not lo <= v <= hi: raise ValueError('%s 값은 %d~%d입니다' % (k, lo, hi))
+            c[k] = v
+    if 'banner' in b: c['banner'] = str(b['banner'])[:500]
+    if 'cap_snap' in b and int(b['cap_snap']) in (256, 1600, 65535): c['cap_snap'] = int(b['cap_snap'])
+    S.put('settings', c); S.audit(r['u']['name'], 'settings', **{k: b[k] for k in b if k in SDEF and k != 'banner'}); return J(c)
+
+
+async def banner(r): return J({'banner': sett()['banner']})
+
+
+@need('admin')
+async def tls(r):
+    """인증서 교체. 키와 짝이 맞는지 먼저 확인하고, 다음 서비스 시작부터 적용한다."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization as se
+    cp, kp = os.path.join(S.root, 'tls.crt'), os.path.join(S.root, 'tls.key')
+    if r.method == 'POST':
+        b = await r.json()
+        with tempfile.TemporaryDirectory(dir=S.root) as d:
+            a, k = os.path.join(d, 'c'), os.path.join(d, 'k'); open(a, 'w').write(b['crt']); open(k, 'w').write(b['key']); os.chmod(k, 0o600)
+            try: ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(a, k)
+            except ssl.SSLError as e: raise ValueError('인증서와 키가 맞지 않습니다: %s' % e.reason)
+            os.replace(a, cp); os.replace(k, kp)
+        S.audit(r['u']['name'], 'tls.replace')
+    c = x509.load_pem_x509_certificate(open(cp, 'rb').read()); return J({'subject': c.subject.rfc4514_string(), 'issuer': c.issuer.rfc4514_string(), 'until': c.not_valid_after_utc.timestamp()})
+
+
+@need('admin')
+async def about(r):
+    import shutil, platform
+    u = shutil.disk_usage(S.root); n = sum(os.path.getsize(os.path.join(a, f)) for a, _, fs in os.walk(C.dir) for f in fs)
+    v = await off(lambda: pkt.run(['-v']).split('\n')[0]) if pkt.TS else '없음'
+    return J({'version': VER, 'python': platform.python_version(), 'tshark': v, 'disk_free': u.free, 'disk_total': u.total, 'caps': len(S.q('select id from cap')), 'cap_bytes': n, 'up': time.time() - T0, 'objects': len(FAB.idx) if FAB else 0})
+
+
+@need('admin')
+async def bundle(r):
+    """지원용 묶음 — 암호, 세션, pcap은 넣지 않는다."""
+    S.audit(r['u']['name'], 'support.bundle'); b = io.BytesIO(); c = S.get('target') or {}
+    with zipfile.ZipFile(b, 'w', zipfile.ZIP_DEFLATED) as z:
+        z.writestr('config.json', json.dumps({k: c.get(k) for k in ('manager', 'nsx_user', 'edge_user', 'same_edge', 'verify')} | {'vcenters': [{k: v.get(k) for k in ('addr', 'user')} for v in c.get('vcenters') or []], 'settings': sett(), 'version': VER}, ensure_ascii=False, indent=1))
+        z.writestr('audit.json', json.dumps(S.q('select * from audit order by t desc limit 2000'), ensure_ascii=False, indent=1)); z.writestr('users.json', json.dumps(S.users(), ensure_ascii=False, indent=1))
+        if FAB and FAB.tree_: z.writestr('nodes.json', json.dumps([{k: x.get(k) for k in ('name', 'kind', 'ip', 'via', 'why', 'nossh', 'error', 'version')} for x in FAB.tree_['edges'] + FAB.tree_['hosts']], ensure_ascii=False, indent=1))
+    return web.Response(body=b.getvalue(), headers={'Content-Disposition': 'attachment; filename="hopsight-support-%s.zip"' % time.strftime('%Y%m%d-%H%M%S'), 'Content-Type': 'application/zip'})
+
+
+@need('viewer')
+async def examples(r):
+    """통신 진단 예시 — 지금 NSX에 있는 VM, VIP, 공개 IP로 만든다."""
+    f = await ready()
+    if not r.query.get('run'): return J(cached('ex') or [])
+    def go():
+        T = f.topo(); q = lambda t: {'Segment': T.seg, 'LBVirtualServer': T.vs, 'PolicyNatRule': T.nat}[t]; ip4 = lambda a: next((i for i in a if ':' not in i and not i.startswith('169.254')), None)
+        vm = T.vm; net, M = [], {}
+        for g in q('Segment'):
+            for u in g.get('subnets') or []:
+                try: net.append((ipaddress.ip_network(u.get('network') or u['gateway_address'], False), g.get('display_name')))
+                except (KeyError, ValueError): pass
+        for v in T.vif[:3000]:
+            m = vm.get(v['owner_vm_id'], {}); i = ip4([a for y in v.get('ip_address_info', []) for a in y.get('ip_addresses', [])])
+            if i and m.get('power_state') == 'VM_RUNNING' and i not in M: M[i] = (m.get('display_name'), next((n for w, n in net if ipaddress.ip_address(i) in w), None))
+        ext = next((i for i, (n, g) in M.items() if not g and re.search('client|test|pc|jump', n or '', re.I)), None) or next((i for i, (n, g) in M.items() if not g), None); ins = [i for i in M if M[i][1]]; src = ext or (ins[0] if ins else None); o = []
+        def add(t, a, b, p, w):
+            if a and b and len(o) < 8: o.append({'t': t, 'src': a, 'dst': b, 'port': str(p or ''), 'proto': 'tcp' if p else 'icmp', 's': w})
+        vs = q('LBVirtualServer'); on = [v for v in vs if v.get('enabled', True)]; vip = {v['ip_address']: v for v in vs}
+        for n in [n for n in q('PolicyNatRule') if n.get('action') == 'DNAT' and n.get('enabled', True) and n.get('destination_network')][:20]:
+            d = n['destination_network'].split('/')[0]; v = vip.get(str(n.get('translated_network')).split('/')[0])
+            if v and v in on: add('외부에서 공개 IP로 접속', src, d, v['ports'][0], 'DNAT와 LB를 지나 서버까지'); break
+        for v in on[:2]: add('LB VIP 접속', src, v['ip_address'], (v.get('ports') or [''])[0], v['display_name'])
+        seg = {}
+        for i in ins: seg.setdefault(M[i][1], []).append(i)
+        for k in seg.values():
+            if len(k) > 1: add('같은 세그먼트 안의 통신', k[0], k[1], '', '%s → %s' % (M[k[0]][0], M[k[1]][0])); break
+        k = list(seg.values())
+        for a, b in list(zip(k, k[1:]))[:2]: add('다른 세그먼트로 통신', a[0], b[0], '', '%s → %s' % (M[a[0]][0], M[b[0]][0]))
+        for v in [v for v in vs if not v.get('enabled', True)][:1]: add('꺼진 VIP 확인', src, v['ip_address'], (v.get('ports') or [''])[0], v['display_name'] + '이 꺼져 있을 때의 결과')
+        return cached('ex', o)
+    return J(await off(go))
+
+
+@need('viewer')
+async def changes(r):
+    """최근 변경과 알람 — vCenter 이벤트, NSX 설정 변경, NSX 알람, 이 프로그램의 작업을 한 시간축으로 모은다."""
+    f = await ready(); mn = min(1440, max(5, int(r.query.get('min', 60)))); now = time.time(); a = now - mn * 60; out, err = [], []
+    def vc(i, v):
+        for e in v.events(a, now + 5):
+            x = e['k'].lower(); sev = 'bad' if 'problem' in x or 'error' in e['s'] or 'lost' in x or 'disconnected' in x or 'fail' in x else 'warn' if 'alarm' in x or 'warning' in e['s'] else 'info'
+            out.append({'t': calendar.timegm(time.strptime(e['t'], '%Y-%m-%dT%H:%M:%S')), 'src': 'vCenter', 'sev': sev, 'kind': '알람' if 'alarm' in x else '이벤트' if x.startswith(('esx.', 'com.')) or 'eventex' in x else '변경', 'obj': e['o'], 'msg': e['m'], 'who': e['u']})
+    def nsx():
+        for x in f.nsx.get('/policy/api/v1/search/query', params={'query': '_last_modified_time:[%d TO *]' % (a * 1000), 'page_size': 500, 'sort_by': '_last_modified_time', 'sort_ascending': 'false'}).get('results', []):
+            k = x.get('resource_type', '')
+            if 'Alarm' in k or x.get('_last_modified_user') in ('system', 'nsx_policy') and k in ('VirtualMachine', 'DiscoveredNode', 'VirtualNetworkInterface'): continue
+            ad = abs(x.get('_last_modified_time', 0) - x.get('_create_time', 0)) < 2000
+            out.append({'t': x['_last_modified_time'] / 1000, 'src': 'NSX', 'sev': 'info', 'kind': '변경', 'obj': x.get('display_name', ''), 'msg': '%s %s' % (k, '생성' if ad else '변경'), 'who': x.get('_last_modified_user', '')})
+    def al():
+        for x in f.nsx.all('/api/v1/alarms?after=%d' % (a * 1000)):
+            out.append({'t': (x.get('last_reported_time') or x.get('_last_modified_time') or 0) / 1000, 'src': 'NSX', 'sev': 'ok' if x.get('status') == 'RESOLVED' else 'bad' if x.get('severity') in ('CRITICAL', 'HIGH') else 'warn', 'kind': '알람', 'obj': x.get('node_display_name') or x.get('entity_id', ''), 'msg': '%s — %s%s' % (x.get('event_type_display_name') or x.get('event_type'), x.get('summary') or x.get('description', ''), ' (해소됨)' if x.get('status') == 'RESOLVED' else ''), 'who': ''})
+    def app_():
+        for x in S.q('select * from audit where t>? order by t desc limit 300', a):
+            if x['what'] not in ('login',): out.append({'t': x['t'], 'src': 'HopSight', 'sev': 'info', 'kind': '작업', 'obj': '', 'msg': x['what'] + ' ' + x['detail'][:160], 'who': x['who']})
+    def go():
+        js_ = [('NSX 변경', nsx, ()), ('NSX 알람', al, ()), ('작업', app_, ())] + [('vCenter ' + v.c['addr'], vc, (i, v)) for i, v in f.vcs.items()]
+        for n, j in [(n, f.pool.submit(fn, *k)) for n, fn, k in js_]:
+            try: j.result(90)
+            except Exception as e: err.append('%s: %s' % (n, e))
+        out.sort(key=lambda z: -z['t']); return {'rows': out[:5000], 'total': len(out), 'err': err}
+    return J(await off(go))
+
+
+LOGS = {'edge': [('syslog', 'syslog', '/var/log/syslog'), ('kern', 'kern.log', '/var/log/kern.log'), ('auth', 'auth.log', '/var/log/auth.log')], 'host': [('vmk', 'vmkernel', '/var/log/vmkernel.log'), ('vob', 'vobd', '/var/log/vobd.log'), ('hostd', 'hostd', '/var/log/hostd.log'), ('nsx', 'nsx-syslog', '/var/log/nsx-syslog.log'), ('dfw', 'dfwpktlogs', '/var/log/dfwpktlogs.log')]}
+
+
+@need('operator')
+async def tail(r):
+    """장비 로그를 흘려 본다. 파일은 정해진 것만 열 수 있고, 화면을 떠나면 장비의 tail도 끝난다."""
+    x = target(r); p = next((p for k, _, p in LOGS.get(x['kind'], []) if k == r.query.get('log')), None)
+    if not p: raise ValueError('볼 수 없는 로그입니다')
+    ws = web.WebSocketResponse(heartbeat=20); await ws.prepare(r); S.audit(r['u']['name'], 'log.tail', target=x['name'], log=p); L = asyncio.get_running_loop(); st = {'stop': False}; q = asyncio.Queue(2000)
+    def put(m):
+        try: q.put_nowait(m)
+        except asyncio.QueueFull: pass
+    def work():
+        ch = s = None
+        try:
+            s = fab().fresh('edgeroot' if x['kind'] == 'edge' else 'host', x['ip']); ch = s.channel(); ch.get_pty('vt100', 4000, 50); ch.settimeout(1); ch.exec_command('tail -n 200 -f ' + p); buf = ''
+            while not st['stop']:
+                try: d = ch.recv(65536)
+                except TimeoutError: continue
+                if not d: break
+                buf += d.decode(errors='replace'); *ln, buf = buf.split('\n')
+                if ln: L.call_soon_threadsafe(put, {'l': [z.rstrip('\r')[:2000] for z in ln]})
+        except Exception as e: L.call_soon_threadsafe(put, {'error': str(e)})
+        finally:
+            try: ch and (ch.send('\x03'), ch.close())
+            except Exception: pass
+            if s: s.close()
+            L.call_soon_threadsafe(put, None)
+    L.run_in_executor(None, work); tok = r.cookies.get('nt', '')
+    async def rd():
+        async for _ in ws: pass
+        st['stop'] = True; put(None)
+    t = asyncio.create_task(rd())
+    try:
+        while not ws.closed and S.who(tok):
+            try: m = await asyncio.wait_for(q.get(), 20)
+            except asyncio.TimeoutError: continue
+            if m is None: break
+            await ws.send_json(m)
+    except (ConnectionError, RuntimeError): pass
+    finally: st['stop'] = True; t.cancel(); await ws.close()
+    return ws
+
+
+@need('viewer')
+async def logs(r): return J({k: [[a, b] for a, b, _ in v] for k, v in LOGS.items()})
+
+
+# 상태 비교 — 작업 전후의 조회 결과를 저장해 달라진 것만 보여 준다
+SKIP = {'perf', 'flow', 'err', 'ses', 'log', 'drop', 'fstat', 'pool', 'fs'}
+SDIR = os.path.join(S.root, 'states'); os.makedirs(SDIR, exist_ok=True)
+
+
+def spath(i):
+    if not re.match(r'^[0-9a-f]{8}$', str(i)): raise ValueError('없는 기록입니다')
+    return os.path.join(SDIR, i + '.json')
+
+
+@need('viewer')
+async def st_list(r):
+    o = []
+    for n in os.listdir(SDIR):
+        try: d = json.load(open(os.path.join(SDIR, n))); o.append({k: d[k] for k in ('id', 'name', 't', 'who', 'n')})
+        except (ValueError, KeyError): pass
+    return J(sorted(o, key=lambda z: -z['t']))
+
+
+@need('operator')
+async def st_new(r):
+    b = await r.json(); f = await ready(); u = r['u']['name']
+    if b.get('delete'): os.path.exists(spath(b['delete'])) and os.unlink(spath(b['delete'])); S.audit(u, 'state.delete', id=b['delete']); return J({'ok': 1})
+    if len(os.listdir(SDIR)) >= 50: raise ValueError('기록은 50개까지입니다. 오래된 것을 지우십시오')
+    xs = [f.idx[i] for i in (b.get('ids') or []) if i in f.idx and f.idx[i]['kind'] in ('edge', 'host')][:40]
+    if not xs: raise ValueError('Edge 또는 호스트를 선택하십시오')
+    def one(x):
+        o = {}
+        for y in [x] + [c for c in x.get('children', []) if c['kind'] in ('sr', 'lb')]:
+            for k, t, fn in inspect_.VIEWS.get(y['kind'], []):
+                if k in SKIP or y['kind'] == 'sr' and k == 'bgp' and y.get('rtype') != 'T0' or x['kind'] == 'host' and x.get('via') != 'ssh': continue
+                try: d = fn(f, y)
+                except Exception as e: d = {'cols': ['오류'], 'rows': [[str(e)]]}
+                o['%s › %s%s' % (x['name'], '' if y is x else y['name'] + ' › ', t)] = d['raw'].splitlines() if 'raw' in d else [' | '.join(str(c.get('v') if isinstance(c, dict) else c) for c in (w[:3] if k == 'hc' else w)) for w in d['rows']]
+        return o
+    def go():
+        a = {}
+        for o in f.pool.map(one, xs): a.update(o)
+        i = secrets.token_hex(4); d = {'id': i, 'name': str(b.get('name') or '')[:80] or time.strftime('%m-%d %H:%M'), 't': time.time(), 'who': u, 'n': len(a), 'data': a}
+        with open(spath(i), 'w') as h: json.dump(d, h, ensure_ascii=False)
+        return i
+    i = await off(go); S.audit(u, 'state.save', name=b.get('name', ''), targets=[x['name'] for x in xs]); return J({'id': i})
+
+
+@need('viewer')
+async def st_diff(r):
+    import difflib
+    def go():
+        a, b = (json.load(open(spath(r.query[k]))) for k in ('a', 'b'))
+        if a['t'] > b['t']: a, b = b, a
+        # 시각, 경과 시간, 누적 카운터는 늘 달라지므로 비교에서 뺀다
+        norm = lambda l: re.sub(r'\b\d{1,2}:\d{2}:\d{2}(\.\d+)?\b|\b\d+(d|h|m|s)\d*(h|m|s)?\b|\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b.*UTC.*|\b\d{5,}\b', '·', l).strip(); o, same = [], 0
+        for k in sorted(set(a['data']) | set(b['data'])):
+            x, y = a['data'].get(k), b['data'].get(k)
+            if x is None or y is None: o.append({'k': k, 'add': len(y or []), 'del': len(x or []), 'd': [['+', l] for l in (y or [])[:200]] or [['-', l] for l in x[:200]], 'only': 'b' if x is None else 'a'}); continue
+            nx, ny = [norm(l) for l in x], [norm(l) for l in y]; d = []
+            if sorted(nx) == sorted(ny): same += 1; continue
+            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, nx, ny, False).get_opcodes():
+                if tag != 'equal': d += [['-', l] for l in x[i1:i2]] + [['+', l] for l in y[j1:j2]]
+            o.append({'k': k, 'add': sum(q[0] == '+' for q in d), 'del': sum(q[0] == '-' for q in d), 'd': d[:400]})
+        return {'a': {k: a[k] for k in ('name', 't')}, 'b': {k: b[k] for k in ('name', 't')}, 'diff': o, 'same': same}
+    try: return J(await off(go))
+    except FileNotFoundError: raise ValueError('없는 기록입니다')
+
+
+@need('viewer')
+async def policy(r):
+    """세그먼트, 게이트웨이, 가상 서버, Pool, NAT 목록 — NSX 구성 기준"""
+    f, k = await ready(), r.match_info['k']
+    def go():
+        t = f.topo(); n = lambda p: t.names.get(p, (p or '').split('/')[-1]); on = lambda x: '켜짐' if x.get('enabled', True) else '꺼짐'
+        if k == 'seg': return [[s.get('display_name'), ', '.join(u.get('gateway_address', '') for u in s.get('subnets') or []), n(s.get('connectivity_path')) if s.get('connectivity_path') else '', 'VLAN ' + ','.join(s['vlan_ids']) if s.get('vlan_ids') else 'Overlay', s.get('overlay_id', ''), cnt.get(s['path'], 0)] for cnt in [{}] for _ in [[cnt.__setitem__(p['parent_path'], cnt.get(p['parent_path'], 0) + 1) for p in t.ports if p.get('parent_path')]] for s in t.seg]
+        if k == 'gw':
+            c, l = {}, {}
+            for s in t.seg: c[s.get('connectivity_path')] = c.get(s.get('connectivity_path'), 0) + 1
+            for s in t.lbs: l[s.get('connectivity_path')] = l.get(s.get('connectivity_path'), 0) + 1
+            return [[x.get('display_name'), y, n(x.get('tier0_path')) if x.get('tier0_path') else '', x.get('ha_mode') or x.get('failover_mode', ''), c.get(x['path'], 0), l.get(x['path'], 0)] for y, L in (('T0', t.t0), ('T1', t.t1)) for x in L]
+        if k == 'vs': return [[v.get('display_name'), v.get('ip_address'), ','.join(v.get('ports', [])), on(v), n2(t.lbp, v.get('lb_service_path')), n2(t.poolp, v.get('pool_path')), n((t.lbp.get(v.get('lb_service_path')) or {}).get('connectivity_path')) if t.lbp.get(v.get('lb_service_path')) else ''] for v in t.vs]
+        if k == 'pool': return [[p.get('display_name'), len(p.get('members', [])), ', '.join('%s:%s' % (m.get('ip_address'), m.get('port', '')) for m in p.get('members', [])[:20]), p.get('algorithm', ''), ', '.join(u.get(p['path'], []))] for u in [{}] for _ in [[u.setdefault(v.get('pool_path'), []).append(v.get('display_name', '')) for v in t.vs]] for p in t.pool]
+        if k == 'nat': return [[x.get('display_name'), x.get('action'), x.get('source_network') or '', x.get('destination_network') or '', x.get('translated_network') or '', n('/'.join(x['path'].split('/')[:4])), on(x)] for x in t.nat]
+        raise ValueError('없는 목록입니다')
+    def n2(d, p): return (d.get(p) or {}).get('display_name', '')
+    return J(await off(go))
+
+
+@need('viewer')
+async def conn(r): return J(dict(STAT, open=FAB.opened() if FAB else 0, live=len(LIVE), cap=len(C.run)))
+
+
+async def reaper(app):
+    while True:
+        await asyncio.sleep(5)
+        try:
+            if FAB: await off(FAB.reap, sett()['idle_s'])
+        except Exception: pass
+
+
+CFILE = os.path.join(S.root, 'cache.json')
+
+
+def cached(k, v=None):
+    """자동 완성과 예시는 마지막 결과를 쓴다. 화면을 여는 것만으로 NSX를 조회하지 않는다."""
+    try: d = json.load(open(CFILE))
+    except (OSError, ValueError): d = {}
+    if d.get('m') != (FAB.c['manager'] if FAB else ''): d = {'m': FAB.c['manager'] if FAB else ''}
+    if v is None: return d.get(k)
+    d[k] = v; open(CFILE + '.tmp', 'w').write(json.dumps(d, ensure_ascii=False)); os.replace(CFILE + '.tmp', CFILE); return v
+
+
+@need('viewer')
+async def loadhost(r):
+    x = target(r)
+    if x.get('lazy'): await off(fab().load_host, x)
+    return J(x)
+
+
+CMD = re.compile(r'^(get|get [A-Za-z0-9 ._:/|,-]{1,180})$')
+
+
+@need('operator')
+async def edgecli(r):
+    """Edge NSX CLI 조회 명령. get으로 시작하는 한 줄만 허용한다."""
+    b = await r.json(); x = (await ready()).idx.get(b.get('id')); c = ' '.join(str(b.get('cmd', '')).split(' ')).strip()
+    if not x or x['kind'] != 'edge': raise ValueError('Edge를 선택하십시오')
+    if not CMD.match(c): raise ValueError('get으로 시작하는 조회 명령만 실행할 수 있습니다')
+    S.audit(r['u']['name'], 'edge.cli', edge=x['name'], cmd=c); t = time.time(); o = await off(lambda: fab().cli(x['ip'], c, timeout=60)); return J({'out': o[-2000000:], 'cost': round(time.time() - t, 2), 'via': 'central' if fab().via.get(x['ip']) else 'direct'})
+
+
+@need('viewer')
+async def overview(r): return J(await off((await ready()).overview))
+
+
+@need('admin')
+async def probe(r):
+    """장비마다 실제로 로그인해 어떤 방법으로 값을 읽는지 확인한다."""
+    f = await ready()
+    def one(x):
+        o = {'id': x['id'], 'name': x['name'], 'ip': x['ip'], 'kind': x['kind'], 'via': x.get('via', ''), 'why': x.get('why') or x.get('nossh') or x.get('error') or '', 'nonsx': bool(x.get('nonsx')), 'cluster': x.get('cluster', '')}
+        try:
+            if x['kind'] == 'edge':
+                try: f.ssh('edgeroot', x['ip']).transport(); o['root'] = 'ok'
+                except Exception as e: o['root'] = str(e)
+            elif x.get('via') == 'ssh': f.ssh('host', x['ip']).run('true')
+        except Exception as e: o['why'] = str(e)
+        return o
+    return J(await off(lambda: list(f.pool.map(one, f.tree_['edges'] + f.tree_['hosts']))))
 
 
 @need('admin')
 async def users(r):
     if r.method == 'POST':
-        b = await r.json()
-        if b['name'] == r['u']['name'] and b['role'] != 'admin': raise ValueError('자기 권한은 낮출 수 없습니다')
-        await off(S.set_user, b['name'], b['pw'], b['role']); S.audit(r['u']['name'], 'user.set', name=b['name'], role=b['role'])
-    return J(S.q('select name,role from user'))
+        b = await r.json(); n, w, me_ = b.get('name', '').strip(), b.get('do'), r['u']['name']
+        have = any(x['name'] == n for x in S.users())
+        if w == 'add':
+            if have: raise ValueError('이미 있는 계정입니다')
+            if not n or len(n) > 40 or not all(ch.isalnum() or ch in '.-_@' for ch in n): raise ValueError('계정에는 문자, 숫자, . - _ @ 만 쓸 수 있습니다')
+            await off(S.set_user, n, b['pw'], b['role'], 1)
+        elif w == 'reset':
+            u = next((x for x in S.users() if x['name'] == n), None)
+            if not u: raise ValueError('없는 계정입니다')
+            if n == me_: raise ValueError('내 암호는 내 계정에서 변경하십시오')
+            await off(S.set_user, n, b['pw'], u['role'], 1)
+        elif w in ('role', 'off', 'delete'):
+            if n == me_: raise ValueError('자기 계정의 권한 변경, 사용 중지, 삭제는 할 수 없습니다')
+            S.edit_user(n, **({'role': b['role']} if w == 'role' else {'off': bool(b['off'])} if w == 'off' else {'delete': True}))
+        else: raise ValueError('잘못된 요청')
+        S.audit(me_, 'user.' + w, name=n, role=b.get('role', ''), off=b.get('off', ''))
+    return J(S.users())
 
 
 @need('admin')
@@ -351,7 +824,8 @@ def make_cert():
 
 async def up(app):
     app['tlock'], app['hlock'] = asyncio.Lock(), asyncio.Lock(); load()
-    if FAB: app['cl'] = asyncio.create_task(off_bg(C.cleanup_stale))
+    app['rp'] = asyncio.create_task(reaper(app))
+    if FAB and S.q('select 1 from span limit 1'): app['cl'] = asyncio.create_task(off_bg(C.cleanup_stale))
 
 
 async def off_bg(f): return await off(f)
@@ -365,13 +839,13 @@ async def down(app):
 
 
 def app():
-    a = web.Application(middlewares=[guard], client_max_size=1 << 16); a.on_startup.append(up); a.on_shutdown.append(down); g, p = a.router.add_get, a.router.add_post
+    a = web.Application(middlewares=[guard], client_max_size=1 << 17); a.on_startup.append(up); a.on_shutdown.append(down); g, p = a.router.add_get, a.router.add_post
     g('/', index); a.router.add_static('/static', STATIC); p('/api/login', login); p('/api/logout', logout); g('/api/me', me); g('/api/tree', tree)
     g('/api/sessions/{id}', sessions); g('/api/live/{id}', live); p('/api/cap', cap_start); g('/api/cap', cap_list); g('/api/cap/{cid}', cap_get); p('/api/cap/{cid}/stop', cap_stop)
     g('/api/cap/{cid}/compare', cap_compare); g('/api/cap/{cid}/zip', cap_zip); g('/api/cap/{cid}/{n:\\d+}/packets', cap_packets); g('/api/cap/{cid}/{n:\\d+}.pcap', cap_file)
     g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/snapshot', snapshot)
     g('/api/cap/{cid}/{n:\\d+}/tcp', cap_tcp); g('/api/hostkeys', hostkeys); p('/api/hostkeys', hostkeys); p('/api/password', password)
-    g('/api/conf', conf_get); p('/api/conf', conf_put); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
+    g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); g('/api/overview', overview); g('/api/probe', probe); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
 
 
 if __name__ == '__main__':

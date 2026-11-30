@@ -24,6 +24,10 @@ class Store:
           create table if not exists cap(id text primary key, t real, who text, state text, doc text);
           create table if not exists span(edge text, sid integer, lif text, primary key(edge, sid));
           create table if not exists hostkey(host text primary key, fp text);''')
+        have = {x[1] for x in self.db.execute('pragma table_info(user)')}
+        for c, d in (('off', 'integer default 0'), ('must', 'integer default 0'), ('last', 'real default 0')):
+            if c not in have: self.db.execute('alter table user add column %s %s' % (c, d))
+        self.db.commit()
         self.sessions, self.fails = {}, {}
 
     def q(self, sql, *a):
@@ -36,24 +40,41 @@ class Store:
     def _h(pw, salt):
         return hashlib.pbkdf2_hmac('sha256', pw.encode(), bytes.fromhex(salt), 600000).hex()
 
-    def set_user(self, name, pw, role):
-        if role not in ROLES or len(pw) < 10 or not name:
-            raise ValueError('역할이 올바르지 않거나 암호가 10자보다 짧습니다')
+    def set_user(self, name, pw, role, must=0):
+        n = (self.get('settings') or {}).get('pw_min', 10)
+        if role not in ROLES or len(pw) < n or not name: raise ValueError('역할이 올바르지 않거나 암호가 %d자보다 짧습니다' % n)
         s = secrets.token_hex(16)
-        self.q('insert or replace into user values(?,?,?)', name, s + '$' + self._h(pw, s), role)
-        self.sessions = {k: v for k, v in self.sessions.items() if v['name'] != name}
+        self.q('insert into user(name,hash,role,must) values(?,?,?,?) on conflict(name) do update set hash=excluded.hash, role=excluded.role, must=excluded.must', name, s + '$' + self._h(pw, s), role, must)
+        self.kick(name)
+
+    def kick(self, name): self.sessions = {k: v for k, v in self.sessions.items() if v['name'] != name}
+
+    def users(self): return self.q('select name,role,off,must,last from user order by name')
+
+    def edit_user(self, name, **k):
+        """권한, 사용 중지, 삭제. 사용할 수 있는 관리자가 한 명도 남지 않는 변경은 막는다."""
+        with self.lock:
+            u = next((x for x in self.users() if x['name'] == name), None)
+            if not u: raise ValueError('없는 계정입니다')
+            if 'role' in k and k['role'] not in ROLES: raise ValueError('역할이 올바르지 않습니다')
+            n = dict(u, **k)
+            if u['role'] == 'admin' and not u['off'] and (k.get('delete') or n['off'] or n['role'] != 'admin') and not any(x['role'] == 'admin' and not x['off'] for x in self.users() if x['name'] != name): raise ValueError('마지막 관리자는 바꾸거나 지울 수 없습니다')
+            if k.get('delete'): self.q('delete from user where name=?', name)
+            else: self.q('update user set role=?, off=? where name=?', n['role'], int(bool(n['off'])), name)
+            self.kick(name)
 
     def login(self, name, pw, ip):
         key = (name, ip); n, until = self.fails.get(key, (0, 0))
         if until > time.time():
-            raise PermissionError('로그인 실패가 반복되어 5분간 잠겼습니다')
+            raise PermissionError('로그인 실패가 반복되어 잠겼습니다. 잠시 뒤 다시 시도하십시오')
         r = self.q('select * from user where name=?', name)
         salt, h = r[0]['hash'].split('$') if r else ('00' * 16, '')
         if not hmac.compare_digest(self._h(pw, salt), h):
-            n += 1; self.fails[key] = (0 if n >= 5 else n, time.time() + 300 if n >= 5 else 0)
+            c = self.get('settings') or {}; m = c.get('lock_n', 5); n += 1; self.fails[key] = (0 if n >= m else n, time.time() + 60 * c.get('lock_min', 5) if n >= m else 0)
             raise PermissionError('계정 또는 암호가 맞지 않습니다')
-        self.fails.pop(key, None); t = secrets.token_urlsafe(32)
-        self.sessions[t] = {'name': name, 'role': r[0]['role'], 'exp': time.time() + 8 * 3600}
+        if r[0]['off']: raise PermissionError('사용이 중지된 계정입니다')
+        self.fails.pop(key, None); self.q('update user set last=? where name=?', time.time(), name); t = secrets.token_urlsafe(32)
+        self.sessions[t] = {'name': name, 'role': r[0]['role'], 'must': r[0]['must'], 'exp': time.time() + 3600 * (self.get('settings') or {}).get('session_h', 8)}
         return t
 
     def who(self, tok):

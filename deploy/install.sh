@@ -2,7 +2,7 @@
 # 빌드용 Ubuntu 24.04 안에서 root로 실행(인터넷 필요). 만들어진 OVA는 인터넷 없이 동작한다.
 set -euxo pipefail
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -q; apt-get -y -q upgrade; apt-get install -y -q python3-venv tcpdump open-vm-tools ufw
+apt-get update -q; apt-get -y -q upgrade; apt-get install -y -q python3-venv tcpdump tshark open-vm-tools ufw
 id nts >/dev/null 2>&1 || useradd -r -s /usr/sbin/nologin -d /var/lib/nsx-troubleshooter nts
 id ntsadmin >/dev/null 2>&1 || useradd -m -s /bin/bash -G sudo ntsadmin
 passwd -l ntsadmin

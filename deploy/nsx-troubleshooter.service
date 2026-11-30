@@ -1,5 +1,5 @@
 [Unit]
-Description=NSX Troubleshooter
+Description=HopSight
 After=network-online.target nts-firstboot.service
 Wants=network-online.target
 Requires=nts-firstboot.service
