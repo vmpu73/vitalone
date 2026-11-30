@@ -1,0 +1,9 @@
+data/
+.venv/
+__pycache__/
+*.pcap
+lab.env
+dist/
+evidence/
+.DS_Store
+tests/ui_check.py

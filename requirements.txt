@@ -1,0 +1,4 @@
+aiohttp==3.14.5
+paramiko==5.1.0
+cryptography==50.0.2
+requests==2.34.2

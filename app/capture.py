@@ -1,0 +1,240 @@
+"""여러 지점 동시 캡처. pcap은 SSH로 흘려 받아 장비에 파일을 남기지 않는다."""
+import json, os, re, secrets, shlex, shutil, subprocess, tempfile, threading, time
+import analyzer
+MAXP, MAXS, MAXB = 12, 300, 100 << 20
+EXPR = re.compile(r'^[A-Za-z0-9 .:/()!=<>&|\[\]-]*$')
+_edge_lock = threading.Lock()
+
+
+def check_expr(e):
+    e = ' '.join((e or '').split())
+    if len(e) > 1500 or not EXPR.match(e) or e.startswith('-'): raise ValueError('필터에 쓸 수 없는 문자가 있습니다')
+    if e:
+        e = re.sub(r'(?<![\w.])(?<!host )(?<!net )(?<!src )(?<!dst )(\d+\.\d+\.\d+\.\d+)(/\d+)?', lambda m: ('net ' if m.group(2) else 'host ') + m.group(0), e)
+        if not shutil.which('tcpdump'): raise ValueError('필터 검사 도구(tcpdump)가 없습니다')
+        with tempfile.NamedTemporaryFile() as t:       # 빈 pcap에 필터를 걸어 문법만 본다(권한이 필요 없음)
+            t.write(b'\xd4\xc3\xb2\xa1\x02\x00\x04\x00' + bytes(8) + b'\x00\x00\x04\x00\x01\x00\x00\x00'); t.flush()
+            r = subprocess.run(['tcpdump', '-r', t.name, e], capture_output=True, timeout=8)
+        if r.returncode: raise ValueError('필터 문법 오류: ' + r.stderr.decode(errors='replace').strip()[-200:])
+    return e
+
+
+class Captures:
+    def __init__(self, store, fab):
+        self.store, self.fab, self.run = store, fab, {}
+        self.dir = os.path.join(store.root, 'captures'); os.makedirs(self.dir, exist_ok=True)
+        for c in store.q("select * from cap where state='running'"):      # 비정상 종료 흔적
+            store.q("update cap set state='interrupted' where id=?", c['id'])
+
+    def cleanup_stale(self):
+        """앱이 죽어 남은 span만 정리. 우리가 기록한 LIF와 같을 때만 지운다."""
+        done = []
+        for s in self.store.q('select * from span'):
+            if any(p.get('edge') == s['edge'] and p.get('sid') == s['sid'] for d in self.run.values() for p in d['points']): continue
+            try: self._close(s['edge'], s['sid'], s['lif']); done.append(s)
+            except Exception: pass
+        return done
+
+    def start(self, who, ids, expr, secs):
+        fab = self.fab(); secs = int(secs); per = [(i, None) if isinstance(i, str) else (str(i['id']), i.get('expr')) for i in ids]
+        if not 1 <= len(per) <= MAXP: raise ValueError('캡처 지점은 1~%d개입니다' % MAXP)
+        if not 1 <= secs <= MAXS: raise ValueError('캡처 시간은 1~%d초입니다' % MAXS)
+        if len([1 for d in self.run.values()]) >= 2: raise ValueError('동시에 실행할 수 있는 캡처는 2건입니다')
+        if shutil.disk_usage(self.dir).free < len(per) * MAXB + (1 << 30): raise ValueError('저장 공간이 부족합니다')
+        self.prune(); expr = check_expr(expr); pts = []
+        for i, pe in per:
+            base, _, stage = i.partition('#'); x = fab.idx.get(base)
+            if not x or x['kind'] not in ('lif', 'pport', 'vmnic', 'vmk', 'vnic'): raise ValueError('캡처할 수 없는 대상입니다')
+            if x['kind'] == 'vnic' and stage in ('pre', 'post') and not x.get('filter'): raise ValueError('%s에는 DFW 필터가 없습니다' % x.get('vm'))
+            if x['kind'] in ('lif', 'pport') and int(x['ver'].split('.')[0]) >= 9: raise ValueError('NSX %s Edge는 이 방식의 캡처가 확인되지 않았습니다(9.1.1에서 tcpdump 비정상 종료)' % x['ver'])
+            nm = {'lif': '%s / %s / %s' % (x.get('edge_name'), x.get('router'), x['name']), 'pport': '%s / %s' % (x.get('edge'), x['name']), 'vnic': '%s.%s' % (x.get('vm'), x['name'])}.get(x['kind'], '%s / %s' % (x.get('host_name'), x['name']))
+            if x['kind'] == 'vnic': nm += {'pre': ' (DFW 전)', 'post': ' (DFW 후)'}.get(stage, ' (스위치 포트)')
+            warn = '이 Edge의 %s는 Standby입니다. 트래픽이 없을 수 있습니다' % x['router'] if x['kind'] == 'lif' and x['ha'] == 'Standby' else ''
+            pts.append({'id': i, 'name': nm, 'expr': check_expr(pe) if pe else expr, 'state': 'starting', 'bytes': 0, 'pkts': 0, 'warn': warn, 'edge': x.get('edge'), 'dev': x.get('edge') or x.get('host'), 'base': base, 'stage': stage, '_x': x, '_stage': stage})
+        for ip in {p['edge'] for p in pts if p['edge']}:
+            if len([p for p in pts if p['edge'] == ip]) > 5: raise ValueError('Edge 하나에서 동시에 잡을 수 있는 지점은 5개입니다(%s)' % ip)
+        cid = time.strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(3)
+        os.makedirs(os.path.join(self.dir, cid)); d = {'id': cid, 't': time.time(), 'who': who, 'expr': expr, 'secs': secs, 'state': 'running', 'points': pts, 'stop': False}
+        self.run[cid] = d; self._save(d); self.store.audit(who, 'capture.start', id=cid, points=[p['name'] for p in pts], expr=expr, secs=secs)
+        threading.Thread(target=self._all, args=(d, fab), daemon=True).start()
+        return cid
+
+    def prune(self, keep=200, size=8 << 30):
+        """오래된 캡처부터 지워 디스크가 차지 않게 한다(최근 200건, 8 GB)."""
+        tot = 0
+        for n, c in enumerate(self.store.q('select id from cap order by t desc')):
+            p = os.path.join(self.dir, c['id']); tot += sum(e.stat().st_size for e in os.scandir(p)) if os.path.isdir(p) else 0
+            if c['id'] not in self.run and (n >= keep or tot > size): shutil.rmtree(p, ignore_errors=True); self.store.q('delete from cap where id=?', c['id'])
+
+    def _all(self, d, fab):
+        gate = threading.Barrier(len(d['points']))
+        ts = [threading.Thread(target=self._one, args=(d, n, p, fab, gate), daemon=True) for n, p in enumerate(d['points'])]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        st = {p['state'] for p in d['points']}
+        d['state'] = 'done' if st <= {'done', 'empty'} else 'failed' if st == {'failed'} else 'partial'
+        self._save(d); self.run.pop(d['id'], None); self.store.audit(d['who'], 'capture.end', id=d['id'], state=d['state'])
+
+    def _save(self, d):
+        doc = json.dumps(self.public(d), ensure_ascii=False)
+        self.store.q('insert or replace into cap values(?,?,?,?,?)', d['id'], d['t'], d['who'], d['state'], doc)
+
+    @staticmethod
+    def public(d):
+        return dict({k: v for k, v in d.items() if k not in ('points', 'stop')}, points=[{k: v for k, v in p.items() if not k.startswith('_')} for p in d['points']])
+
+    def _open(self, fab, x):
+        ip, lif = x['edge'], x['lif']
+        with _edge_lock:
+            for sid in range(5, 0, -1):                     # 0번은 start capture가 쓰므로 건드리지 않음
+                if '[]' not in re.sub(r'\s', '', self._ports(fab, ip, sid)): continue
+                self.store.q('insert or replace into span values(?,?,?)', ip, sid, lif)
+                try:
+                    out = fab.cli(ip, 'set capture session %d interface %s direction dual' % (sid, lif))
+                    for _ in range(10):
+                        if 'span-%d' % sid in fab.ssh('edgeroot', ip).run('ls /sys/class/net'): return sid
+                        time.sleep(.5)
+                    raise RuntimeError('span 생성 실패: ' + out.strip()[:120])
+                except Exception:
+                    self._close(ip, sid, lif); raise
+        raise RuntimeError('비어 있는 캡처 세션이 없습니다')
+
+    @staticmethod
+    def _ports(fab, ip, sid):
+        m = re.search(r'PORTS\s*:\s*(.*)', fab.cli(ip, 'get capture session %d' % sid)); return m.group(1) if m else '?'
+
+    def _close(self, ip, sid, lif):
+        fab = self.fab(); p = self._ports(fab, ip, sid)
+        if lif in p:
+            fab.cli(ip, 'del capture session %d' % sid)
+            if lif in self._ports(fab, ip, sid): raise RuntimeError('span-%d 정리 실패 — Edge %s에서 직접 확인 필요' % (sid, ip))
+        self.store.q('delete from span where edge=? and sid=?', ip, sid)
+
+    def _one(self, d, n, p, fab, gate):
+        x, sid, ch, log, err, own = p['_x'], None, None, '', '', None
+        path = os.path.join(self.dir, d['id'], '%02d.pcap' % n); secs, e = d['secs'], p['expr']
+        try:
+            try:
+                if x['kind'] in ('lif', 'pport'):
+                    sid = self._open(fab, x); p['sid'] = sid; c = own = fab.fresh('edgeroot', x['edge'])      # Edge는 연결 하나당 채널 수가 적어 지점마다 연결을 따로 쓴다
+                    cmd = 'exec timeout -s INT %d tcpdump -U -nni span-%d -Z root -s 256 -w - %s' % (secs, sid, shlex.quote(e))
+                else:
+                    c = own = fab.fresh('host', x['host']); st = p['_stage']
+                    src = {'vmnic': '--uplink %s --dir 2' % x['name'], 'vmk': '--vmk %s --dir 2' % x['name'], 'vnic': '--dvfilter %s --stage %s' % (x.get('filter'), st) if st in ('pre', 'post') else '--switchport %s --dir 2' % x['port']}[x['kind']]
+                    f = '(%s)' % e if e else ''
+                    if x['kind'] == 'vmnic' and e: f = '(%s or (udp port 6081 and geneve and %s))' % (f, f)     # 오버레이 안쪽도 검색
+                    noself = 'not (host %s and tcp port 22)' % x['host'] if x['kind'] in ('vmnic', 'vmk') else ''
+                    f = ' and '.join(filter(None, [noself, f]))
+                    tag = 'nt%s%02d' % (d['id'][-6:], n)
+                    cmd = "echo Y | timeout -t %d -s INT pktcap-uw %s -s 256 -o - 2>/dev/null | tcpdump-uw -U -r - -w - %s" % (secs, src, shlex.quote(f))
+                c.transport()                                   # 로그인까지 끝낸 뒤 함께 출발해야 시작 시각이 맞는다
+            except Exception:
+                gate.abort(); raise
+            try: gate.wait(45)                                    # 모든 지점이 준비된 뒤 함께 시작
+            except threading.BrokenBarrierError: pass
+            ch = c.channel(); ch.settimeout(2); ch.exec_command(cmd); p['state'] = 'running'; p['began'] = time.time(); end = time.time() + secs + 20
+            with open(path, 'wb') as fh:
+                while True:
+                    try: b = ch.recv(1 << 16)
+                    except TimeoutError: b = None
+                    while ch.recv_stderr_ready(): log += ch.recv_stderr(4096).decode(errors='replace')
+                    if b == b'': break
+                    if b: fh.write(b); fh.flush(); p['bytes'] += len(b)
+                    if p['bytes'] > MAXB: err = '용량 상한(100 MB)에서 중단'; break
+                    if d['stop']: err = '사용자가 중지'; break
+                    if time.time() > end: err = '종료 시간 초과'; break
+            while ch.recv_stderr_ready(): log += ch.recv_stderr(4096).decode(errors='replace')
+            rc = ch.recv_exit_status() if not err else None
+            p['secs'] = round(time.time() - p['began'], 1); p['rc'] = rc
+            for _ in analyzer.pcap_packets(path): p['pkts'] += 1
+            m = re.search(r'(\d+) packets dropped by kernel', log); p['dropped'] = int(m.group(1)) if m else None
+            if p['bytes'] < 24: raise RuntimeError('캡처가 비정상 종료됨(pcap 머리글 없음) ' + log.strip()[-160:])
+            if not err and p['secs'] < secs * .8: raise RuntimeError('요청 %d초보다 빨리 끝남(%.1f초) %s' % (secs, p['secs'], log.strip()[-160:]))
+            p['state'] = 'done' if p['pkts'] else 'empty'; p['note'] = err or ('' if p['pkts'] else '패킷 0건')
+        except Exception as ex:
+            p['state'] = 'failed'; p['note'] = str(ex) or type(ex).__name__
+        finally:
+            if ch:
+                ch.close()
+                if x['kind'] not in ('lif', 'pport') and err: self._kill_host(fab, x, p)
+            if own: own.close()
+            if sid:
+                try: self._close(x['edge'], sid, x['lif'])
+                except Exception as ex: p['note'] = (p.get('note') or '') + ' / 정리 확인 필요: %s' % ex
+            self._save(d)
+
+    @staticmethod
+    def _kill_host(fab, x, p):
+        # 채널을 닫으면 tcpdump-uw가 먼저 끝나고 pktcap-uw는 SIGPIPE 또는 timeout으로 끝난다.
+        p['note'] = (p.get('note') or '') + ' (호스트 프로세스는 남은 시간 안에 자동 종료)'
+
+    def get(self, cid):
+        if cid in self.run: return self.public(self.run[cid])
+        r = self.store.q('select doc,state from cap where id=?', cid)
+        return dict(json.loads(r[0]['doc']), state=r[0]['state']) if r else None
+
+    def path(self, cid, n):
+        return os.path.join(self.dir, cid, '%02d.pcap' % int(n))
+
+    def compare(self, cid):
+        """같은 패킷을 지점별로 맞춘다. 지점마다 시작 · 종료가 조금씩 달라 두 지점이 함께 잡던 시간 안의 패킷만 누락으로 센다."""
+        # TSO · LRO 때문에 같은 데이터가 지점마다 다른 크기로 잘리므로 TCP 데이터는 순번 범위(바이트)로, 나머지는 패킷으로 맞춘다.
+        # 순수 ACK는 LRO가 합칠 수 있어 누락 판정에서 뺀다.
+        d = self.get(cid); P = d['points']; N = len(P); lim, cut, T, R = 60000, False, [{} for _ in P], [{} for _ in P]; win, cnt = [None] * N, [{} for _ in P]
+        for n in range(N):
+            for i, q in enumerate(analyzer.pcap_packets(self.path(cid, n))):
+                if i >= lim: cut = True; break
+                win[n] = (win[n][0] if win[n] else q['t'], q['t'])
+                if not q.get('src'): continue
+                f5 = (q['src'], q.get('sport'), q['dst'], q.get('dport'), q['proto']); cnt[n][f5] = cnt[n].get(f5, 0) + 1
+                if q['proto'] == 'tcp' and 'seq' in q:
+                    if q.get('plen', 0) > 0: R[n].setdefault(f5, []).append([q['seq'], q['seq'] + q['plen']]); k = ('D', q['seq'], q['seq'] + q['plen'])
+                    elif set(q.get('flags', '')) & set('SFR'): k = ('C', q['seq'], q['flags'])
+                    else: continue
+                else: k = ('P', q.get('ipid'), q.get('plen'))
+                T[n].setdefault((f5, k), q['t'])
+            for f5, v in R[n].items():
+                v.sort(); m = []
+                for x in v:
+                    if m and x[0] <= m[-1][1]: m[-1][1] = max(m[-1][1], x[1])
+                    else: m.append(list(x))
+                R[n][f5] = m
+        def has(b, f5, k):
+            if (f5, k) in T[b]: return True
+            return k[0] == 'D' and any(x[0] <= k[1] and k[2] <= x[1] for x in R[b].get(f5, ()))
+        off = {}
+        for a in range(N):
+            for b in range(N):
+                if a == b: continue
+                z = sorted(T[b][k] - T[a][k] for k in T[a].keys() & T[b].keys())
+                off[a, b] = 0.0 if P[a].get('dev') and P[a].get('dev') == P[b].get('dev') else z[len(z) // 2] if len(z) >= 3 else None
+        F = {}
+        for n in range(N):
+            for f5, c in cnt[n].items(): F.setdefault(f5, {'n': [0] * N, 'miss': [0] * N, 'keys': set()})['n'][n] = c
+            for f5, k in T[n]: F[f5]['keys'].add(k)
+        for f5, f in F.items():
+            for b in range(N):
+                pair = [a for a in range(N) if a != b and P[a].get('base') and P[a].get('base') == P[b].get('base') and f['n'][a]]      # 같은 vNIC의 DFW 전 · 후
+                if not f['n'][b] and not pair or not win[b]: continue
+                lost = []
+                for k in f['keys']:
+                    if has(b, f5, k): continue
+                    for a in (pair if not f['n'][b] else range(N)):
+                        if a == b or (f5, k) not in T[a] or off.get((a, b)) is None: continue
+                        t = T[a][f5, k] + off[a, b]
+                        if win[b][0] + .3 < t < win[b][1] - .3: lost.append(k); break
+                # 큰 조각 하나와 작은 조각 여러 개가 같은 바이트를 가리킬 수 있어 겹치는 것은 한 번만 센다
+                e = -1
+                for k in sorted((k for k in lost if k[0] == 'D'), key=lambda k: k[1:]):
+                    if k[1] >= e: f['miss'][b] += 1
+                    e = max(e, k[2])
+                f['miss'][b] += sum(1 for k in lost if k[0] != 'D')
+        rows = sorted(({'src': '%s:%s' % (k[0], k[1] or ''), 'dst': '%s:%s' % (k[2], k[3] or ''), 'proto': k[4], 'n': f['n'], 'miss': f['miss'], 'uniq': max(f['n'])} for k, f in F.items()), key=lambda r: (-sum(r['miss']), -r['uniq']))
+        return {'points': [p['name'] for p in P], 'rows': rows[:300], 'total': len(rows), 'cut': cut, 'miss': [sum(f['miss'][n] for f in F.values()) for n in range(N)]}
+
+    def packets(self, cid, n, limit=400):
+        out, t0 = [], None
+        for q in analyzer.pcap_packets(self.path(cid, n)):
+            t0 = q['t'] if t0 is None else t0
+            out.append({'t': round(q['t'] - t0, 6), 'proto': q.get('proto'), 'src': '%s:%s' % (q.get('src', ''), q.get('sport', '')), 'dst': '%s:%s' % (q.get('dst', ''), q.get('dport', '')), 'flags': q.get('flags', ''), 'seq': q.get('seq'), 'len': q.get('len'), 'ttl': q.get('ttl')})
+            if len(out) >= limit: break
+        return out

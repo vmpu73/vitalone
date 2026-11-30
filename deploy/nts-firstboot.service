@@ -1,0 +1,12 @@
+[Unit]
+Description=NSX Troubleshooter initial configuration
+After=open-vm-tools.service systemd-networkd.service
+Wants=open-vm-tools.service
+Before=nsx-troubleshooter.service ssh.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/nts-firstboot
+TimeoutStartSec=180
+[Install]
+WantedBy=multi-user.target
