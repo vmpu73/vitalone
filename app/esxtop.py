@@ -42,14 +42,14 @@ class Esxtop:
             while not self.stop:
                 try: d = self.ch.recv(65536)
                 except TimeoutError:
-                    if time.time() - quiet > 30: raise RuntimeError('esxtop 출력이 30초 동안 없습니다')
+                    if time.time() - quiet > 30: raise RuntimeError('No esxtop output for 30 seconds')
                     continue
                 if not d:
                     e = b''
                     while self.ch.recv_stderr_ready(): e += self.ch.recv_stderr(4096)
-                    raise RuntimeError('esxtop이 끝났습니다 ' + e.decode(errors='replace')[-200:])
+                    raise RuntimeError('esxtop ended ' + e.decode(errors='replace')[-200:])
                 quiet = time.time(); buf += d
-                if len(buf) > 16 << 20: raise RuntimeError('esxtop 출력이 너무 큽니다')
+                if len(buf) > 16 << 20: raise RuntimeError('esxtop output is too large')
                 while b'\n' in buf:
                     l, buf = buf.split(b'\n', 1)
                     with self.cond: self.last = (time.time(), shape(json.loads(l))); self.cond.notify_all()
@@ -64,8 +64,8 @@ class Esxtop:
     def next(self, t, wait=20):
         with self.cond:
             self.cond.wait_for(lambda: self.stop or (self.last and self.last[0] > t), wait)
-            if self.stop: raise RuntimeError(self.err or 'esxtop 중지됨')
-            if not self.last or self.last[0] <= t: raise RuntimeError('esxtop 값을 기다리는 중입니다')
+            if self.stop: raise RuntimeError(self.err or 'esxtop stopped')
+            if not self.last or self.last[0] <= t: raise RuntimeError('Waiting for esxtop values')
             return self.last
 
 

@@ -1,7 +1,7 @@
 """내보낸 OVF에 배포 속성을 넣고 OVA로 묶는다: ovf_props.py <폴더> <out.ova> <버전>"""
 import glob, hashlib, os, re, sys, tarfile
 d, out, ver = sys.argv[1:4]; f = glob.glob(d + '/**/*.ovf', recursive=True)[0]; s = open(f).read()
-PR = [('ip', 'string', 'IP 주소/Prefix (예: 10.0.0.10/24, 비우면 DHCP)', '네트워크', 0), ('gateway', 'string', 'Gateway', '네트워크', 0), ('dns', 'string', 'DNS 서버(쉼표로 구분)', '네트워크', 0), ('ntp', 'string', 'NTP 서버(쉼표로 구분)', '네트워크', 0), ('hostname', 'string', '호스트 이름', '네트워크', 0), ('web_password', 'string', '웹 admin 암호(10자 이상)', '암호', 1), ('os_password', 'string', '콘솔 · SSH 계정 ntsadmin 암호(10자 이상, 콜론 제외)', '암호', 1)]
+PR = [('ip', 'string', 'IP address/Prefix (e.g. 10.0.0.10/24, blank for DHCP)', 'Network', 0), ('gateway', 'string', 'Gateway', 'Network', 0), ('dns', 'string', 'DNS servers (comma separated)', 'Network', 0), ('ntp', 'string', 'NTP servers (comma separated)', 'Network', 0), ('hostname', 'string', 'Host name', 'Network', 0), ('web_password', 'string', 'Web admin password (10 or more characters)', 'Passwords', 1), ('os_password', 'string', 'Console and SSH (ntsadmin) password (10 or more characters, no colon)', 'Passwords', 1)]
 ps, cat = '', ''
 for k, t, l, c, p in PR:
     if c != cat: ps += '<Category>%s</Category>\n' % c; cat = c
@@ -19,7 +19,7 @@ for x, q in ((cpu, 1), (mem, 1024)):
         v = z['cpu'] if x is cpu else z['ram'] * 1024; y = x.replace('<Item>', '<Item ovf:configuration="%s">' % z['key'], 1); y = re.sub(r'(<rasd:VirtualQuantity>)\d+', r'\g<1>%d' % v, y); y = re.sub(r'(<rasd:ElementName>)[^<]*', r'\g<1>%s' % ('%d virtual CPU(s)' % v if x is cpu else '%dMB of memory' % v), y); n += y
     s = s.replace(x, n, 1)
 s = re.sub(r'<vmw:CoresPerSocket[^>]*>\d+</vmw:CoresPerSocket>\s*', '', s)
-dep = '<DeploymentOptionSection><Info>Form factor</Info>\n' + ''.join('<Configuration ovf:id="%s"%s><Label>%s — %d vCPU, %d GB</Label><Description>호스트 %s, VM %s, Edge %d, T1 %d, 세그먼트 %s, 가상 서버 %s, vCenter %d. 동시 실시간 %d, 기록 %d GB. 권장 디스크 %d GB</Description></Configuration>\n' % (z['key'], ' ovf:default="true"' if z['key'] == 'small' else '', z['name'], z['cpu'], z['ram'], format(z['hosts'], ','), format(z['vms'], ','), z['edges'], z['t1'], format(z['segs'], ','), format(z['vs'], ','), z['vcs'], z['live'], z['recgb'], z['disk']) for z in ff.ALL) + '</DeploymentOptionSection>\n'
+dep = '<DeploymentOptionSection><Info>Form factor</Info>\n' + ''.join('<Configuration ovf:id="%s"%s><Label>%s (%d vCPU, %d GB)</Label><Description>Up to %s hosts, %s VMs, %d Edges, %d T1 gateways, %s segments, %s virtual servers, %d vCenters. %d concurrent live objects, %d GB of recordings. Recommended disk %d GB</Description></Configuration>\n' % (z['key'], ' ovf:default="true"' if z['key'] == 'small' else '', z['name'], z['cpu'], z['ram'], format(z['hosts'], ','), format(z['vms'], ','), z['edges'], z['t1'], format(z['segs'], ','), format(z['vs'], ','), z['vcs'], z['live'], z['recgb'], z['disk']) for z in ff.ALL) + '</DeploymentOptionSection>\n'
 s = re.sub(r'(<VirtualSystem[ >])', lambda m: dep + m.group(1), s, count=1)
 s = s.replace('</VirtualSystem>', sec + '</VirtualSystem>', 1); s = re.sub(r'<vmw:ExtraConfig[^>]*vmw:key="(guestinfo|nvram|migrate|pciBridge)[^>]*/>\s*', '', s); s = re.sub(r'<File ovf:href="[^"]*\.nvram"[^>]*/>\s*', '', s)
 s = s.replace('nts-build', 'vitalone') if 'nts-build-disk' in s else s

@@ -15,7 +15,7 @@ def peer(host):
     c = ssl._create_unverified_context()
     try:
         with socket.create_connection((host, 443), 8) as s, c.wrap_socket(s, server_hostname=host) as t: d = t.getpeercert(True)
-    except OSError as e: raise ValueError('%s:443에 연결하지 못했습니다(%s)' % (host, e))
+    except OSError as e: raise ValueError('Could not connect to %s:443 (%s)' % (host, e))
     x = x509.load_der_x509_certificate(d); h = hashlib.sha256(d).hexdigest().upper()
     return {'fp': ':'.join(h[i:i + 2] for i in range(0, 64, 2)), 'subject': x.subject.rfc4514_string(), 'issuer': x.issuer.rfc4514_string(), 'until': x.not_valid_after_utc.timestamp()}
 
@@ -31,14 +31,16 @@ class VC:
 
     def _post(self, body):
         import devices; devices.hit('vc')
-        r = self.s.post('https://%s/sdk' % self.c['addr'], data=('<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soapenv:Body>%s</soapenv:Body></soapenv:Envelope>' % body).encode(),
+        c = self.s
+        if c is None: raise RuntimeError('The vCenter connection was closed')
+        r = c.post('https://%s/sdk' % self.c['addr'], data=('<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema"><soapenv:Body>%s</soapenv:Body></soapenv:Envelope>' % body).encode(),
                         headers={'Content-Type': 'text/xml; charset=utf-8', 'SOAPAction': 'urn:vim25/7.0'}, timeout=40)
         try: x = strip(ET.fromstring(r.content))
-        except ET.ParseError: raise RuntimeError('vCenter 응답을 읽지 못했습니다(HTTP %s)' % r.status_code)
+        except ET.ParseError: raise RuntimeError('Could not read the vCenter response (HTTP %s)' % r.status_code)
         f = x.find('.//Fault')
         if f is not None:
             d = f.find('detail'); k = d[0].tag if d is not None and len(d) else ''
-            raise RuntimeError('계정 또는 암호가 맞지 않습니다' if 'InvalidLogin' in k else 'NotAuthenticated' if 'NotAuthenticated' in k else f.findtext('faultstring') or k)
+            raise RuntimeError('Incorrect username or password' if 'InvalidLogin' in k else 'NotAuthenticated' if 'NotAuthenticated' in k else f.findtext('faultstring') or k)
         return x.find('Body')[0]
 
     def call(self, m, this, inner=''):
@@ -57,25 +59,36 @@ class VC:
                     self.s = None
 
     def login(self):
-        if time.time() < self.bad: raise RuntimeError('vCenter 인증 실패 후 재시도 대기 중')
+        with self.lock:
+            self.busy += 1; self.last = time.time()      # 로그인하는 동안 유휴 연결로 보고 끊지 않게
+            try: self._login()
+            finally: self.busy -= 1; self.last = time.time()
+
+    def _login(self):
+        if time.time() < self.bad: raise RuntimeError('Waiting to retry after vCenter authentication failure')
         self.s = requests.Session(); self.s.verify = bool(self.c.get('verify'))
         if self.c.get('fp'): self.s.mount('https://', Pin(self.c['fp']))
         try:
             x = self._post('<RetrieveServiceContent xmlns="urn:vim25"><_this type="ServiceInstance">ServiceInstance</_this></RetrieveServiceContent>')[0]
             self.sc = {k: (x.find(k).get('type'), x.findtext(k)) for k in ('rootFolder', 'propertyCollector', 'viewManager', 'sessionManager', 'perfManager') if x.find(k) is not None}; self.ver = x.findtext('about/version'); self.build = x.findtext('about/build'); self.name = x.findtext('about/fullName')
             t, i = self.sc['sessionManager']; self._post('<Login xmlns="urn:vim25"><_this type="%s">%s</_this><userName>%s</userName><password>%s</password></Login>' % (t, i, escape(self.c['user']), escape(self.c['pw'])))
-        except requests.RequestException as e: self.s = None; raise RuntimeError('%s에 연결하지 못했습니다(%s)' % (self.c['addr'], type(e).__name__))
+        except requests.RequestException as e: self.s = None; raise RuntimeError('Could not connect to %s (%s)' % (self.c['addr'], type(e).__name__))
         except RuntimeError as e:
             self.s = None
-            if '암호' in str(e): self.bad = time.time() + 120      # 반복 실패로 계정이 잠기지 않게
+            if 'password' in str(e): self.bad = time.time() + 120      # 반복 실패로 계정이 잠기지 않게
             raise
 
     def close(self):
+        """호출 중이면 잠깐 기다렸다가 끊는다. 다른 스레드가 쓰는 세션을 빼앗지 않는다."""
+        got = self.lock.acquire(timeout=3); s, self.s = self.s, None
         try:
-            if self.s: self.call('Logout', self.sc['sessionManager'])
-        except Exception: pass
-        if self.s: self.s.close()
-        self.s = None
+            if s and got and self.sc:
+                t, i = self.sc['sessionManager']
+                try: s.post('https://%s/sdk' % self.c['addr'], data=('<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><Logout xmlns="urn:vim25"><_this type="%s">%s</_this></Logout></soapenv:Body></soapenv:Envelope>' % (t, i)).encode(), headers={'Content-Type': 'text/xml; charset=utf-8', 'SOAPAction': 'urn:vim25/7.0'}, timeout=8)
+                except requests.RequestException: pass
+            if s: s.close()
+        finally:
+            if got: self.lock.release()
 
     def props(self, types):
         """{형식: [속성]} → {moid: {'_t': 형식, 속성: 요소}}"""

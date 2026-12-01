@@ -9,11 +9,11 @@ try: sh('growpart', '/dev/sda', '1')
 except (subprocess.CalledProcessError, OSError): pass
 else: sh('resize2fs', '/dev/sda1')
 try: x = sh('vmtoolsd', '--cmd', 'info-get guestinfo.ovfEnv')
-except subprocess.CalledProcessError: fail('OVF 속성이 없습니다. vCenter에서 OVF로 배포해야 합니다')
+except subprocess.CalledProcessError: fail('No OVF properties. Deploy the OVA from vCenter')
 N = '{http://schemas.dmtf.org/ovf/environment/1}'
 P = {e.get(N + 'key'): (e.get(N + 'value') or '').strip() for e in ET.fromstring(x).iter(N + 'Property')}
 host = P.get('hostname') or 'nsx-troubleshooter'
-if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,62}', host): fail('hostname 값이 올바르지 않습니다')
+if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,62}', host): fail('Invalid hostname')
 ns = [str(ipaddress.ip_address(v)) for v in re.split(r'[,\s]+', P.get('dns', '')) if v]
 ntp = [v for v in re.split(r'[,\s]+', P.get('ntp', '')) if re.fullmatch(r'[A-Za-z0-9.:-]+', v)]
 y = 'network:\n  version: 2\n  ethernets:\n    nic0:\n      match: {name: "en*"}\n'
@@ -21,7 +21,7 @@ if P.get('ip'):
     try:
         ip = ipaddress.ip_interface(P['ip']); gw = ipaddress.ip_address(P['gateway'])
         if ip.network.prefixlen == 32 or gw not in ip.network: raise ValueError
-    except (ValueError, KeyError): fail('ip(예: 10.0.0.10/24)와 gateway를 확인하십시오')
+    except (ValueError, KeyError): fail('Check ip (e.g. 10.0.0.10/24) and gateway')
     y += '      dhcp4: false\n      addresses: [%s]\n      routes: [{to: default, via: %s}]\n' % (ip, gw)
 else: y += '      dhcp4: true\n'
 if ns: y += '      nameservers: {addresses: [%s]}\n' % ', '.join(ns)
@@ -33,8 +33,8 @@ sh('timedatectl', 'set-timezone', 'Asia/Seoul')
 done = STATE + '/.initialized'
 if not os.path.exists(done):
     w, o = P.get('web_password', ''), P.get('os_password', '')
-    if len(w) < 10 or len(o) < 10: fail('web_password와 os_password는 10자 이상이어야 합니다. VM을 지우고 다시 배포하십시오')
-    if '\n' in o + w or ':' in o: fail('os_password에는 콜론을 쓸 수 없습니다')
+    if len(w) < 10 or len(o) < 10: fail('web_password and os_password must be 10 or more characters. Delete the VM and deploy again')
+    if '\n' in o + w or ':' in o: fail('os_password cannot contain a colon')
     sh('chpasswd', input='ntsadmin:%s\n' % o); sh('usermod', '-U', 'ntsadmin')
     sh('ssh-keygen', '-A')
     sh('runuser', '-u', 'nts', '--', 'env', 'NT_DATA=' + STATE, '/opt/nsx-troubleshooter/venv/bin/python', '/opt/nsx-troubleshooter/app/server.py', 'adduser', 'admin', 'admin', input=w + '\n')

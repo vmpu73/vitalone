@@ -7,16 +7,16 @@ def flat(kind, d):
     """저장한 표본을 이름과 숫자로 편다."""
     if kind == 'live': return {k: v for k, v in d.items() if isinstance(v, (int, float))}
     if kind == 'top':
-        w = max(d['vm'], key=lambda v: v['rdymax'], default=None); o = {'CPU 평균 %': d['cpu']['avg'], 'CPU 가장 바쁜 코어 %': d['cpu']['max'], '메모리 사용 %': d['mem']['used'], 'Balloon MB': d['mem']['balloon'], 'Swap MB': d['mem']['swap'], 'VM 최대 Ready %': w['rdymax'] if w else 0, '드롭 최대 %': max([max(n['rxd'], n['txd']) for n in d['net']] or [0]), '디스크 지연 최대 ms': max([x['gavg'] for x in d['device']] or [0])}
-        for v in sorted(d['vm'], key=lambda v: -v['used'])[:30]: o['VM %s CPU 사용 %%' % v['name']] = v['used']; o['VM %s Ready %%' % v['name']] = v['rdymax']
+        w = max(d['vm'], key=lambda v: v['rdymax'], default=None); o = {'CPU average %': d['cpu']['avg'], 'CPU busiest core %': d['cpu']['max'], 'Memory used %': d['mem']['used'], 'Balloon MB': d['mem']['balloon'], 'Swap MB': d['mem']['swap'], 'VM max Ready %': w['rdymax'] if w else 0, 'Drop max %': max([max(n['rxd'], n['txd']) for n in d['net']] or [0]), 'Disk latency max ms': max([x['gavg'] for x in d['device']] or [0])}
+        for v in sorted(d['vm'], key=lambda v: -v['used'])[:30]: o['VM %s CPU used %%' % v['name']] = v['used']; o['VM %s Ready %%' % v['name']] = v['rdymax']
         return o
-    if kind == 'core': return {**{'DPDK 코어 %s %%' % z['core']: z['usage'] for z in d['dp']}, **{'서비스 코어 %s %%' % z['core']: z['usage'] for z in d['svc']}, **{'DPDK slowpath 코어 %s pps' % z['core']: z['slowpath'] for z in d['dp']}, **{'서비스 %s %%' % k: v for k, v in (d.get('group') or [])}, **({'메모리 사용 %': d['mem']} if d.get('mem') is not None else {})}
+    if kind == 'core': return {**{'DPDK core %s %%' % z['core']: z['usage'] for z in d['dp']}, **{'Service core %s %%' % z['core']: z['usage'] for z in d['svc']}, **{'DPDK slowpath Core %s pps' % z['core']: z['slowpath'] for z in d['dp']}, **{'Service %s %%' % k: v for k, v in (d.get('group') or [])}, **({'Memory used %': d['mem']} if d.get('mem') is not None else {})}
     return {}
 
 
 class Records:
     def __init__(self, store):
-        self.s, self.dir, self.lock, self.open, self.full = store, os.path.join(store.root, 'records'), threading.RLock(), {}, False
+        self.s, self.dir, self.lock, self.open, self.full = store, os.path.join(store.root, 'records'), threading.RLock(), {}, False; self.tomb = {}
         os.makedirs(self.dir, exist_ok=True)
         store.q('create table if not exists rec(id text primary key, kind text, obj text, name text, t0 real, t1 real, n integer, bytes integer, who text, note text)')
         for r in store.q('select * from rec'):      # 비정상 종료 때 덜 적힌 크기를 맞춘다
@@ -25,17 +25,18 @@ class Records:
             elif os.path.getsize(p) != r['bytes']: store.q('update rec set bytes=? where id=?', os.path.getsize(p), r['id'])
 
     def path(self, i):
-        if not re.match(r'^[0-9a-f]{12}$', str(i)): raise ValueError('없는 기록입니다')
+        if not re.match(r'^[0-9a-f]{12}$', str(i)): raise ValueError('Recording not found')
         return os.path.join(self.dir, i + '.gz')
 
     def used(self): return (self.s.q('select coalesce(sum(bytes),0) b from rec')[0]['b'])
 
     def quota(self): return int(ff.L['recgb'] * (1 << 30))
 
-    def put(self, kind, obj, name, who, data, t=None, gap=120):
+    def put(self, kind, obj, name, who, data, t=None, gap=120, since=None):
         """같은 대상의 값이 이어지면 한 기록에 붙인다."""
         if not (self.s.get('settings') or {}).get('record', 1): return None
         t = t or time.time(); k = (kind, obj)
+        if self.tomb.get(k, 0) >= (since or t): return None      # 삭제하기 전에 읽기 시작한 값은 다시 적지 않는다
         with self.lock:
             if self.used() > self.quota(): self.full = True; return None
             self.full = False; r = self.open.get(k)
@@ -58,18 +59,18 @@ class Records:
         with gzip.open(self.path(r['id']), 'ab', 6) as h: h.write(('\n'.join(r['buf']) + '\n').encode())
         r['buf'] = []; r['fl'] = time.time(); self.s.q('update rec set t1=?, n=?, bytes=? where id=?', r['t1'], r['n'], os.path.getsize(self.path(r['id'])), r['id'])
 
-    def sweep(self, all_=False):
+    def sweep(self, all_=False, now=False):
         with self.lock:
             for k, r in list(self.open.items()):
-                if r['buf'] and (all_ or time.time() - r['fl'] > 10): self.flush(r)
+                if r['buf'] and (all_ or now or time.time() - r['fl'] > 10): self.flush(r)
                 if all_ or time.time() - r['t1'] > 180: self.open.pop(k, None)
 
     def list(self):
-        self.sweep(); return self.s.q('select * from rec order by t0 desc limit 2000')
+        self.sweep(now=True); return self.s.q('select * from rec order by t0 desc limit 2000')
 
     def rows(self, i):
         self.sweep(); p = self.path(i)
-        if not os.path.exists(p): raise ValueError('없는 기록입니다')
+        if not os.path.exists(p): raise ValueError('Recording not found')
         with self.lock, gzip.open(p, 'rt') as h: L = h.read().splitlines()
         for l in L:
             try: yield json.loads(l)
@@ -77,7 +78,7 @@ class Records:
 
     def series(self, obj, kind, a, b, mx=1500):
         """기간 안에 있는 여러 기록을 이어 하나의 시계열로 만든다. 줄일 때는 구간마다 최솟값이 아니라 최댓값을 남긴다."""
-        self.sweep(); o = []
+        self.sweep(now=True); o = []
         for r in self.s.q('select * from rec where obj=? and kind=? and t1>=? and t0<=? order by t0', obj, kind, a, b):
             for t, d in self.rows(r['id']):
                 if a <= t <= b: o.append((t, flat(kind, d)))
@@ -104,6 +105,7 @@ class Records:
                     p = self.path(r['id'])
                     with gzip.open(p + '.tmp', 'wb', 6) as h: h.write(('\n'.join(json.dumps(x, ensure_ascii=False) for x in keep) + '\n').encode())
                     os.replace(p + '.tmp', p); self.s.q('update rec set t0=?, t1=?, n=?, bytes=? where id=?', keep[0][0], keep[-1][0], len(keep), os.path.getsize(p), r['id']); cut += 1
+            if obj and kind: self.tomb[(kind, obj)] = time.time()
             self.full = self.used() > self.quota()
         return gone, cut
 

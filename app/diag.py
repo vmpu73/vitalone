@@ -21,15 +21,15 @@ def lbcache(f):
             except Exception: return []
             q = []
             for r in j.get('results', []):
-                q += [(v['status'], '가상 서버', (l['display_name'], nv.get(v.get('virtual_server_path'), ''))) for v in r.get('virtual_servers', []) if v.get('status') not in ('UP', 'DISABLED')]
-                q += [(m.get('status'), 'Pool 멤버', (l['display_name'], '%s %s:%s' % (nv.get(p.get('pool_path'), ''), m.get('ip_address'), m.get('port')))) for p in r.get('pools', []) for m in p.get('members', []) if m.get('status') not in ('UP', 'UNUSED', 'DISABLED')]
+                q += [(v['status'], 'Virtual server', (l['display_name'], nv.get(v.get('virtual_server_path'), ''))) for v in r.get('virtual_servers', []) if v.get('status') not in ('UP', 'DISABLED')]
+                q += [(m.get('status'), 'Pool member', (l['display_name'], '%s %s:%s' % (nv.get(p.get('pool_path'), ''), m.get('ip_address'), m.get('port')))) for p in r.get('pools', []) for m in p.get('members', []) if m.get('status') not in ('UP', 'UNUSED', 'DISABLED')]
             return q
         with cf.ThreadPoolExecutor(8) as p:
             for q in p.map(one, t.lbs): o += q
         f.lbc = (time.time(), o[:500]); return f.lbc[1]
 
 
-def health(f):
+def health(f, ids=None):
     """지금 이상한 것만 모은다. 확인 못 한 것은 정상으로 치지 않고 '확인 못 함'으로 남긴다."""
     out, ok = [], []
     def add(sev, cat, name, msg, tid='', view='', hint=''): out.append({'sev': sev, 'cat': cat, 'name': name, 'msg': msg, 'id': tid, 'view': view, 'hint': hint})
@@ -41,52 +41,52 @@ def health(f):
         for x in f.tree_['mgr']:
             g, _ = f.sample(x)
             for k, v in g.items():
-                if '디스크' in k and v >= 80 or '메모리' in k and v >= 90 or 'CPU' in k and v >= 100: add('warn', 'Manager', x['name'], '%s: %s' % (k.replace(' %', ''), '%.1f%%' % v), x['id'])
-        ok.append('NSX Manager 클러스터 · 자원')
+                if 'Disk' in k and v >= 80 or 'Memory' in k and v >= 90 or 'CPU' in k and v >= 100: add('warn', 'Manager', x['name'], '%s: %s' % (k.replace(' %', ''), '%.1f%%' % v), x['id'])
+        ok.append('NSX Manager cluster · resources')
     def alarms():
-        for a in V.alarms(f)['rows']: add('bad' if a[0]['!'] == 'bad' else 'warn', 'NSX 알람', '%s / %s' % (a[1], a[2]), a[4], '', '', a[5])
-        ok.append('NSX 알람')
+        for a in V.alarms(f)['rows']: add('bad' if a[0]['!'] == 'bad' else 'warn', 'NSX alarms', '%s / %s' % (a[1], a[2]), a[4], '', '', a[5])
+        ok.append('NSX alarms')
     def vcs():
         for i, v in (f.tree_.get('vc') or {}).items():
             if v.get('error'): add('unk', 'vCenter', v['name'], v['error']); continue
             for d in v['ds']:
-                if not d['ok']: add('bad', '데이터스토어', d['name'], '접근할 수 없습니다')
-                elif d['cap'] and d['free'] / d['cap'] < .1: add('warn', '데이터스토어', d['name'], '여유 공간 %.0f%%' % (100 * d['free'] / d['cap']))
-            ok.append('vCenter %s: 호스트 연결, 데이터스토어' % v['name'])
+                if not d['ok']: add('bad', 'Datastore', d['name'], 'Not accessible')
+                elif d['cap'] and d['free'] / d['cap'] < .1: add('warn', 'Datastore', d['name'], 'Free space %.0f%%' % (100 * d['free'] / d['cap']))
+            ok.append('vCenter %s: host connection, datastores' % v['name'])
     def edge(x):
         if x.get('error'): return add('unk', 'Edge', x['name'], x['error'])
         j = js(f.cli(x['ip'], 'get edge-cluster status | json'))
         t0 = any(r['kind'] == 'sr' and r.get('rtype') == 'T0' for r in x['children'])      # T0 없는 Edge(T1 · LB 전용)는 Routing Down이 평소 상태
         no = not t0 and str(j.get('node_status')) == 'Up (Routing Down)'; peers = set()
-        if no: add('info', 'Edge', x['name'], 'Routing Down — 이 Edge에는 T0가 없습니다', x['id'], 'cl', 'T0를 두지 않는 Edge라면 정상입니다. T0가 있어야 하는 Edge라면 배치를 확인하십시오')
-        elif not str(j.get('node_status')) == 'Up': add('bad', 'Edge', x['name'], 'Edge 노드 상태 %s' % j.get('node_status'), x['id'], 'cl')
+        if no: add('info', 'Edge', x['name'], 'Routing Down: this Edge has no T0', x['id'], 'cl', 'Normal if this Edge is not meant to host a T0. Otherwise check the placement')
+        elif not str(j.get('node_status')) == 'Up': add('bad', 'Edge', x['name'], 'Edge node status %s' % j.get('node_status'), x['id'], 'cl')
         for k, v in (j.get('service_status') or {}).items():
             if v != 'Up' and not (no and k == 'routing_status'): add('bad', 'Edge', x['name'], '%s %s' % (k, v), x['id'], 'cl')
         for p in j.get('peers', []):
             for s in p.get('sessions', []):
                 if s.get('state') == 'Concat Path Down' and no: peers.add(str(s.get('remote_ip')))
-                elif s.get('state') != 'Up': add('bad', 'Edge', x['name'], '상대 Edge %s 채널 %s' % (s.get('remote_ip'), s.get('state')), x['id'], 'cl')
-        if peers: add('warn', 'Edge', x['name'], '상대 Edge %s 채널 Concat Path Down' % ', '.join(sorted(peers)), x['id'], 'cl', 'T0가 없는 Edge의 Routing Down과 함께 나타납니다. BFD 세션과 T1의 Active/Standby가 정상인지 확인하십시오')
+                elif s.get('state') != 'Up': add('bad', 'Edge', x['name'], 'Peer Edge %s channel %s' % (s.get('remote_ip'), s.get('state')), x['id'], 'cl')
+        if peers: add('warn', 'Edge', x['name'], 'Peer Edge %s channel Concat Path Down' % ', '.join(sorted(peers)), x['id'], 'cl', 'Appears together with Routing Down on an Edge without a T0. Confirm that BFD sessions and T1 Active/Standby are normal')
         for b in js(f.cli(x['ip'], 'get bfd-sessions | json')):
             if b.get('state') != 'up': add('bad', 'BFD', x['name'], '%s → %s %s (%s)' % (b.get('local_address'), b.get('remote_address'), b.get('state'), b.get('diag')), x['id'], 'bfd')
         g, c0 = f.sample(x); time.sleep(2); _, c1 = f.sample(x)
-        g.update({k[2:]: c1[k] - v for k, v in c0.items() if k.endswith('드롭 pps') and k in c1})
+        g.update({k[2:]: c1[k] - v for k, v in c0.items() if k.endswith('Drop pps') and k in c1})
         for k, v in g.items():
-            if k.startswith('코어') and v >= 80: add('bad', 'Edge', x['name'], 'Datapath %s: %.0f%%' % (k.replace(' %', ''), v), x['id'], 'perf', '코어 하나만 높으면 큰 흐름 하나에 쏠린 것입니다')
-            if k.endswith('드롭 pps') and v > 0: add('bad', 'Edge', x['name'], '%s: 점검하는 몇 초 동안 +%d' % (k.replace(' pps', ''), v), x['id'], 'ports')
-            if k.startswith('GFW half-open') and v >= 1000: add('warn', 'GFW', x['name'], '%s: %d' % (k, v), x['id'], '', 'SYN에 응답이 없는 연결이 많습니다. 세션 검색에서 Source IP를 확인하십시오')
+            if k.startswith('Core') and v >= 80: add('bad', 'Edge', x['name'], 'Datapath %s: %.0f%%' % (k.replace(' %', ''), v), x['id'], 'perf', 'One high core means a single large flow')
+            if k.endswith('Drop pps') and v > 0: add('bad', 'Edge', x['name'], '%s: +%d during the few seconds of the check' % (k.replace(' pps', ''), v), x['id'], 'ports')
+            if k.startswith('GFW half-open') and v >= 1000: add('warn', 'GFW', x['name'], '%s: %d' % (k, v), x['id'], '', 'Many connections without a SYN response. Check the source IP in Session Search')
         for m in V.mempool(f, x)['rows']:
-            if m[3] >= 85: add('warn', 'Edge', x['name'], '메모리 풀 %s %.0f%%' % (m[0], m[3]), x['id'], 'pool')
+            if m[3] >= 85: add('warn', 'Edge', x['name'], 'Memory pool %s %.0f%%' % (m[0], m[3]), x['id'], 'pool')
         for l in f.cli(x['ip'], 'get filesystem-stats').splitlines():
             m = re.search(r'(\d+)%\s+(\S+)$', l)
-            if m and int(m.group(1)) >= 80: add('warn', 'Edge', x['name'], '디스크 %s %s%%' % (m.group(2), m.group(1)), x['id'], 'fs')
+            if m and int(m.group(1)) >= 80: add('warn', 'Edge', x['name'], 'Disk %s %s%%' % (m.group(2), m.group(1)), x['id'], 'fs')
         nlb = [r for r in x['children'] if r['kind'] == 'lb' and r['ha'] == 'Active']; many = len(nlb) > 8
         if many:      # LB가 많으면 명령 하나로 전체 상태를 본다
             for m in re.finditer(r'Display-Name\s*:\s*(.*\S)\s*\n\s*Enabled\s*:\s*(\S+)\s*\n\s*LB-State\s*:\s*(\S+)', f.cli(x['ip'], 'get load-balancers status', timeout=180)):
-                if m.group(2) == 'True' and m.group(3) != 'ready': add('bad', 'LB', m.group(1), 'LB 상태 %s' % m.group(3), x['id'])
+                if m.group(2) == 'True' and m.group(3) != 'ready': add('bad', 'LB', m.group(1), 'LB status %s' % m.group(3), x['id'])
             names = {r['name'] for r in nlb}
             for st, what, n in lbcache(f):
-                if n[0] in names: add('bad', 'LB', n[0], '%s %s %s' % (what, n[1], st), next((r['id'] for r in nlb if r['name'] == n[0]), ''), 'vs' if what == '가상 서버' else 'hc')
+                if n[0] in names: add('bad', 'LB', n[0], '%s %s %s' % (what, n[1], st), next((r['id'] for r in nlb if r['name'] == n[0]), ''), 'vs' if what == 'Virtual server' else 'hc')
         for r in x['children']:
             if r['kind'] == 'lb' and many: continue
             if r['kind'] == 'sr' and r['ha'] == 'Active' and 'T0' in r.get('rtype', ''):
@@ -94,24 +94,24 @@ def health(f):
                     if b[3] not in ('Established', 'Estab'): add('bad', 'BGP', x['name'], '%s → %s %s' % (r['name'], b[1], b[3]), r['id'], 'bgp')
             if r['kind'] == 'lb' and r['ha'] == 'Active':
                 for p in V.lb_pool(f, r)['rows']:
-                    if str(p[1]['v']).lower() != 'up' or p[2] != p[3]: add('bad' if str(p[1]['v']).lower() != 'up' else 'warn', 'LB', r['name'], 'Pool %s %s — 멤버 %s개 중 %s개 Up' % (p[0], p[1]['v'], p[2], p[3]), r['id'], 'hc')
+                    if str(p[1]['v']).lower() != 'up' or p[2] != p[3]: add('bad' if str(p[1]['v']).lower() != 'up' else 'warn', 'LB', r['name'], 'Pool %s %s: of %s members, %s are Up' % (p[0], p[1]['v'], p[2], p[3]), r['id'], 'hc')
                 for v in V.lb_vs(f, r)['rows']:
-                    if str(v[3]['v']).lower() != 'up': add('bad', 'LB', r['name'], '가상 서버 %s %s' % (v[0], v[3]['v']), r['id'], 'vs')
-        ok.append('%s: HA, BFD, 코어, 드롭, 메모리, 디스크, BGP, LB' % x['name'])
+                    if str(v[3]['v']).lower() != 'up': add('bad', 'LB', r['name'], 'Virtual server %s %s' % (v[0], v[3]['v']), r['id'], 'vs')
+        ok.append('%s: HA, BFD, cores, drops, memory, disk, BGP, LB' % x['name'])
     def host(x):
-        if x.get('down'): add('bad', '호스트', x['name'], 'vCenter 연결 상태 %s' % x['down'], x['id'])
-        if x.get('error'): return add('unk', '호스트', x['name'], x['error'])
-        if x.get('mem', 0) >= 95: add('warn', '호스트', x['name'], '메모리 사용 %.0f%%' % x['mem'], x['id'])
-        if x.get('lazy'): return ok.append('%s: 연결 상태, 메모리(vCenter)' % x['name'])
+        if x.get('down'): add('bad', 'Hosts', x['name'], 'vCenter connection state %s' % x['down'], x['id'])
+        if x.get('error'): return add('unk', 'Hosts', x['name'], x['error'])
+        if x.get('mem', 0) >= 95: add('warn', 'Hosts', x['name'], 'Memory used %.0f%%' % x['mem'], x['id'])
+        if x.get('lazy'): return ok.append('%s: connection state, memory (vCenter)' % x['name'])
         if x.get('nossh'):
-            if x.get('nonsx'): return ok.append('%s: 연결 상태, 메모리(vCenter)' % x['name'])
-            return add('info', '호스트', x['name'], 'vCenter와 NSX 값만 확인했습니다 — ' + x['nossh'], x['id'], '', 'TEP, 드롭, DFW 세션까지 확인하려면 데이터 소스에서 ESX 계정을 등록하십시오')
+            if x.get('nonsx'): return ok.append('%s: connection state, memory (vCenter)' % x['name'])
+            return add('info', 'Hosts', x['name'], 'Only vCenter and NSX values were checked: ' + x['nossh'], x['id'], '', 'Register an ESX account in Integrations to check TEP, drops and DFW sessions')
         for b in V.hbfd(f, x)['rows']:
             if b[2]['v'] != 'up': add('bad', 'TEP', x['name'], '%s → %s %s' % (b[0], b[1], b[2]['v']), x['id'], 'bfd')
         o = f.ssh('host', x['ip']).run('esxcli network nic list')
         for l in o.splitlines()[2:]:
             c = l.split()
-            if len(c) > 4 and c[3] == 'Up' and c[4] != 'Up': add('bad', '호스트', x['name'], '%s 링크 %s' % (c[0], c[4]), x['id'], 'nic')
+            if len(c) > 4 and c[3] == 'Up' and c[4] != 'Up': add('bad', 'Hosts', x['name'], '%s link %s' % (c[0], c[4]), x['id'], 'nic')
         cmd = ';'.join('echo @%s; vsish -e cat /net/pNics/%s/stats | grep -E "^ *(Rx|Tx) (Dropped|Errors|Missed Errors):"' % (n['name'], n['name']) for n in x['children'] if n['kind'] == 'vmnic')
         cmd += ';echo @@;' + ';'.join('echo "@%s"; vsish -e cat /net/portsets/%s/ports/%s/vmxnet3/rxSummary 2>/dev/null | grep -E "running out of buffers|1st ring is full"' % (n['id'], n['portset'], n['port']) for v in x['children'] if v['kind'] == 'vm' for n in v['children'])
         def snap():
@@ -122,20 +122,24 @@ def health(f):
             return d
         a = snap(); time.sleep(3); b = snap()
         for k, v in b.items():
-            if v > a.get(k, v): n = f.idx.get(k[0]); add('warn', '호스트', x['name'], '%s: 3초 동안 %s +%d' % (('%s.%s' % (n['vm'], n['name'])) if n else k[0], k[1], v - a[k]), n['id'] if n else x['id'])
+            if v > a.get(k, v): n = f.idx.get(k[0]); add('warn', 'Hosts', x['name'], '%s: in 3 seconds %s +%d' % (('%s.%s' % (n['vm'], n['name'])) if n else k[0], k[1], v - a[k]), n['id'] if n else x['id'])
         m = re.search(r'Free:(\d+)', f.ssh('host', x['ip']).run('vsish -e cat /memory/comprehensive')); t = re.search(r'Physical memory estimate:(\d+)', f.ssh('host', x['ip']).run('vsish -e cat /memory/comprehensive'))
-        if m and t and int(m.group(1)) / int(t.group(1)) < .05: add('warn', '호스트', x['name'], '여유 메모리 %.1f%%' % (100 * int(m.group(1)) / int(t.group(1))), x['id'])
+        if m and t and int(m.group(1)) / int(t.group(1)) < .05: add('warn', 'Hosts', x['name'], 'Free memory %.1f%%' % (100 * int(m.group(1)) / int(t.group(1))), x['id'])
         z = re.search(r'pfstatepl\s.*?maxObj =\s*(-?\d+).*?inUse =\s*(\d+)', f.ssh('host', x['ip']).run('vsipioctl getmeminfo'))
-        if z and int(z.group(1)) > 0 and int(z.group(2)) / int(z.group(1)) > .8: add('bad', 'DFW', x['name'], 'DFW 세션 %s / %s' % (z.group(2), z.group(1)), x['id'], 'vsip')
-        ok.append('%s: TEP, NIC 링크, 드롭 증가, vNIC 버퍼, 메모리, DFW 세션' % x['name'])
-    jobs = [('NSX Manager', mgr, ()), ('NSX 알람', alarms, ()), ('vCenter', vcs, ())] + [(e['name'], edge, (e,)) for e in f.tree_['edges']] + [(h['name'], host, (h,)) for h in f.tree_['hosts']]
+        if z and int(z.group(1)) > 0 and int(z.group(2)) / int(z.group(1)) > .8: add('bad', 'DFW', x['name'], 'DFW sessions %s / %s' % (z.group(2), z.group(1)), x['id'], 'vsip')
+        ok.append('%s: TEP, NIC link, drop increase, vNIC buffers, memory, DFW sessions' % x['name'])
+    sel = lambda k: f.tree_[k] if ids is None else [x for x in f.tree_[k] if x['id'] in ids]
+    E, Hs = sel('edges'), sel('hosts')
+    for x in f.tree_['hosts']:
+        if x.get('down') and x not in Hs: add('bad', 'Hosts', x['name'], 'vCenter connection state %s' % x['down'], x['id'])
+    jobs = [('NSX Manager', mgr, ()), ('NSX alarms', alarms, ()), ('vCenter', vcs, ())] + [(e['name'], edge, (e,)) for e in E] + [(h['name'], host, (h,)) for h in Hs]
     with cf.ThreadPoolExecutor(12) as p:
         fs = [(n, p.submit(fn, *a)) for n, fn, a in jobs]
         for n, r in fs:
             try: r.result()
-            except Exception as e: add('unk', '점검', n, str(e) or type(e).__name__)
+            except Exception as e: add('unk', 'Check', n, str(e) or type(e).__name__)
     o = {'bad': 0, 'warn': 1, 'unk': 2, 'info': 3}
-    return {'t': time.time(), 'find': sorted(out, key=lambda z: (o[z['sev']], z['cat'])), 'ok': sorted(ok), 'edges': len(f.tree_['edges']), 'hosts': len(f.tree_['hosts']), 'mgr': len(f.tree_['mgr'])}
+    return {'t': time.time(), 'find': sorted(out, key=lambda z: (o[z['sev']], z['cat'])), 'ok': sorted(ok), 'edges': len(E), 'hosts': len(Hs), 'ne': len(f.tree_['edges']), 'nh': len(f.tree_['hosts']), 'ids': None if ids is None else list(ids), 'mgr': len(f.tree_['mgr'])}
 
 
 def find_sessions(f, q):
@@ -148,9 +152,9 @@ def find_sessions(f, q):
         for m in t.pool:
             if any(q.get('ip_address') == ip for q in m.get('members', [])): gws |= {(t.lbp.get(v.get('lb_service_path')) or {}).get('connectivity_path') for v in t.vs if v.get('pool_path') == m['path']}
         gws |= {t.t0of(g) for g in gws if g}; nm = {t.names.get(g, '') for g in gws if g}; gset = {x['id'] for x in gl if x['ptype'] in ('uplink', 'service') and (x['router'].split('-', 1)[-1] in nm or not nm and x['router'].startswith('SR-') and any(x['router'] == 'SR-' + q.get('display_name', '') for q in t.t0))}; gset = set(sorted(gset)[:80])
-        note = '게이트웨이가 많아 이 IP가 지나는 %s의 인터페이스 %d개만 확인했습니다' % (', '.join(sorted(n for n in nm if n)) or 'Tier-0', len(gset))
+        note = 'Many gateways exist, so only those this IP passes (%s) were checked, %d interfaces' % (', '.join(sorted(n for n in nm if n)) or 'Tier-0', len(gset))
     if f.lazy:      # 호스트가 많으면 이 IP를 쓰는 VM의 호스트만 읽는다
-        t = f.topo(); r = t.locate(ip); note = (note + '. ' if note else '') + 'DFW는 %s의 vNIC에서만 찾았습니다' % r['vm'] if r.get('vm') else '이 IP를 쓰는 VM을 찾지 못해 게이트웨이 방화벽만 확인했습니다'
+        t = f.topo(); r = t.locate(ip); note = (note + '. ' if note else '') + 'DFW was searched only on the vNICs of %s' % r['vm'] if r.get('vm') else 'No VM uses this IP, so only the gateway firewall was searched'
     for x in walk(f.tree_):
         if f.lazy and x['kind'] == 'vnic' and x['id'] != r.get('vnic'): continue
         if big and x['kind'] == 'lif' and x['id'] not in gset: continue
@@ -247,7 +251,7 @@ class Topo:
 
 def diagnose(f, q):
     src, dst = str(ipa.ip_address(q['src'].strip())), str(ipa.ip_address(q['dst'].strip())); proto = q.get('proto') or 'tcp'; port = int(q['port']) if q.get('port') else 0
-    if proto not in ('tcp', 'udp', 'icmp') or not 0 <= port <= 65535: raise ValueError('프로토콜 또는 포트가 올바르지 않습니다')
+    if proto not in ('tcp', 'udp', 'icmp') or not 0 <= port <= 65535: raise ValueError('Invalid protocol or port')
     t = f.topo(); A, B0 = t.locate(src), t.locate(dst); hops, chk, pts = [], [], []
     jobs, bg = [], cf.ThreadPoolExecutor(8)
     def hop(kind, name, sub='', ids=(), leg=''): hops.append({'kind': kind, 'name': name, 'sub': sub, 'ids': [i for i in ids if i], 'leg': leg})
@@ -259,32 +263,32 @@ def diagnose(f, q):
     final, leg = dst, flt(src, dst)
     def endpoint(X, who, e):
         if not X.get('vm'): return
-        if X.get('power') != 'VM_RUNNING': add('bad', who, 'VM %s 전원 상태 %s' % (X['vm'], X.get('power')))
-        else: add('ok', who, 'VM %s — %s, 세그먼트 %s' % (X['vm'], X.get('host'), X.get('seg', '(NSX 세그먼트 아님)')), X.get('vnic', ''))
+        if X.get('power') != 'VM_RUNNING': add('bad', who, 'VM %s power state %s' % (X['vm'], X.get('power')))
+        else: add('ok', who, 'VM %s: %s, segment %s' % (X['vm'], X.get('host'), X.get('seg', '(not an NSX segment)')), X.get('vnic', ''))
         if X.get('vnic'):
             x = f.idx[X['vnic']]
             if X['filter']:
                 jobs.append(bg.submit(dfw, x, who)); pt(x['id'] + '#pre', e); pt(x['id'] + '#post', e)
-            else: add('warn', who + ' DFW', 'DFW 필터가 없습니다(Exclusion List이거나 NSX 세그먼트가 아님)', x['id']); pt(x['id'], e)
+            else: add('warn', who + ' DFW', 'No DFW filter (in the Exclusion List or not on an NSX segment)', x['id']); pt(x['id'], e)
         else:
             h = f.idx.get('host:' + (X.get('hostid') or '')) or {}
-            add('info' if h.get('nossh') else 'unk', who, '이 호스트에 ESX 계정이 없어 vNIC과 DFW를 확인하지 못했습니다' if h.get('nossh') else '호스트에서 vNIC을 찾지 못했습니다. 대상 목록을 새로 고치십시오')
+            add('info' if h.get('nossh') else 'unk', who, 'No ESX account for this host, so the vNIC and DFW were not checked' if h.get('nossh') else 'The vNIC was not found on the host. Sync the inventory')
     def dfw(x, who):
                 try:
                     o = f.ssh('host', x['host']).run('vsipioctl getfilterstat -f %s' % x['filter']); a = [int(z) for z in re.search(r'v4 drop:\s*(\d+)\s+(\d+)', o).groups()]; time.sleep(2)
                     b = [int(z) for z in re.search(r'v4 drop:\s*(\d+)\s+(\d+)', f.ssh('host', x['host']).run('vsipioctl getfilterstat -f %s' % x['filter'])).groups()]; d = sum(b) - sum(a)
-                    add('warn' if d else 'ok', who + ' DFW', '최근 2초 DFW 차단 %d 패킷(누적 수신 %d, 송신 %d)' % (d, b[0], b[1]), x['id'], 'rules')
+                    add('warn' if d else 'ok', who + ' DFW', 'DFW drops in the last 2 s: %d packets (total Rx %d, Tx %d)' % (d, b[0], b[1]), x['id'], 'rules')
                 except Exception as ex: add('unk', who + ' DFW', str(ex))
     T0 = t.t0of(A.get('gw')) or t.t0of(B0.get('gw')) or t.t0of(B0.get('nat_gw')) or next((t.t0of((next((s for s in t.lbs if s['path'] == v.get('lb_service_path')), {})).get('connectivity_path', '')) for v in B0.get('vs', [])), '')
     if not T0 and len(t.t0) == 1: T0 = t.t0[0]['path']
     def north(e, gw):
         z = t.t0of(gw) or T0; u = t.lifs(z, ('uplink',))
         if u: hop('T0', t.names.get(z, z), '%s Active: %s' % (u[0]['edge_name'], ', '.join(x['name'] for x in u)), [x['id'] for x in u], e); [pt(x['id'], e) for x in u]
-        elif z: add('unk', 'T0', '%s의 Active uplink를 찾지 못했습니다' % t.names.get(z, z))
+        elif z: add('unk', 'T0', 'No active uplink found for %s' % t.names.get(z, z))
         if gw and '/tier-1s/' in gw:
             l = t.lifs(gw, ('uplink',))
             if l: hop('T1', t.names.get(gw), 'Active %s' % l[0]['edge_name'], [x['id'] for x in l], e); [pt(x['id'], e) for x in l]; gfw(l[0], e)
-            else: hop('T1', t.names.get(gw), '분산 라우팅(SR 없음)', (), e)
+            else: hop('T1', t.names.get(gw), 'Distributed routing (no SR)', (), e)
         for x in u: gfw(x, e)
     done = set()
     def gfw(x, e):
@@ -295,10 +299,10 @@ def diagnose(f, q):
         try:
             n = [s for s in f.sessions(x) if all(i in (s['src'].rsplit(':', 1)[0], s['dst'].rsplit(':', 1)[0]) for i in ips)]; st = sorted({s['state'] for s in n if s['state']})
             half = [s for s in n if re.search(r'SYN_SENT|SYN_RCVD|SYN', s['state'])]
-            add('warn' if half else 'ok' if n else 'info', 'GFW 세션 %s / %s' % (x['router'], x['name']), '%d개%s' % (len(n), ' — ' + ', '.join(st[:4]) if st else '') if n else '지금 이 주소의 세션이 없습니다(트래픽이 없거나 여기까지 오지 않음)', x['id'], 'ses')
-        except Exception as ex: add('unk', 'GFW 세션 %s' % x['name'], str(ex))
-    hop('src', A.get('vm') or src, '%s%s' % (src, ' · ' + A['seg'] if A.get('seg') else ' · NSX 외부' if not A.get('vm') else ''), [A.get('vnic')], leg)
-    if not A.get('vm') and not A.get('seg'): add('info', 'Source', '%s는 NSX 외부 주소로 보입니다' % src)
+            add('warn' if half else 'ok' if n else 'info', 'GFW sessions %s / %s' % (x['router'], x['name']), '%d%s' % (len(n), ' — ' + ', '.join(st[:4]) if st else '') if n else 'No session for these addresses now (no traffic, or it does not reach this point)', x['id'], 'ses')
+        except Exception as ex: add('unk', 'GFW sessions %s' % x['name'], str(ex))
+    hop('src', A.get('vm') or src, '%s%s' % (src, ' · ' + A['seg'] if A.get('seg') else ' · Outside NSX' if not A.get('vm') else ''), [A.get('vnic')], leg)
+    if not A.get('vm') and not A.get('seg'): add('info', 'Source', '%s appears to be outside NSX' % src)
     endpoint(A, 'Source', leg)
     for u in A.get('uplinks', [])[:2]: pt(u, leg)
     B = B0; ext = not A.get('gw')
@@ -309,46 +313,46 @@ def diagnose(f, q):
         final = new; leg = flt(src, final); B = t.locate(final); ext = False
     if B.get('vs'):
         v = next((x for x in B['vs'] if not port or str(port) in x.get('ports', [])), None)
-        if not v: add('bad', 'LB', '%s에 포트 %s 가상 서버가 없습니다(있는 포트: %s)' % (final, port, ', '.join(p for x in B['vs'] for p in x.get('ports', []))))
+        if not v: add('bad', 'LB', '%s has no virtual server on port %s (ports present: %s)' % (final, port, ', '.join(p for x in B['vs'] for p in x.get('ports', []))))
         else:
             s = next((x for x in t.lbs if x['path'] == v.get('lb_service_path')), {}); gw = s.get('connectivity_path', '')
             if ext: north(leg, gw if t.t0of(gw) else B.get('gw') or t.arm(gw) or gw)      # VIP 세그먼트가 다른 게이트웨이에 있으면 그 게이트웨이를 지난다
             lbx = [x for x in walk(f.tree_) if x['kind'] == 'lb' and x['ha'] == 'Active' and x['name'] == s.get('display_name')]; svc = t.lifs(gw, ('service',)) or t.lifs(gw, ('uplink',))
             hop('LB', 'LB ' + v.get('display_name', ''), 'VIP %s:%s%s' % (final, ','.join(v.get('ports', [])), ' · Active %s' % lbx[0]['edge'] if lbx else ''), [x['id'] for x in lbx + svc], leg); [pt(x['id'], leg) for x in svc]; [gfw(x, leg) for x in svc]
-            if not v.get('enabled', True): add('warn', 'LB', 'NSX 가상 서버가 꺼져 있습니다. 다른 LB(Avi 등)가 같은 VIP를 처리하면 접속될 수 있습니다')
+            if not v.get('enabled', True): add('warn', 'LB', 'The NSX virtual server is disabled. The connection can still work if another LB (such as Avi) serves the same VIP')
             po = next((x for x in t.pool if x['path'] == v.get('pool_path')), {}); hc = {}
             for x in lbx:
                 try:
                     hc.update({r[0]: r for r in V.lb_hc(f, x)['rows']})
                     for r in V.lb_vs(f, x)['rows']:
-                        if r[0] == v.get('display_name'): add('ok' if str(r[3]['v']).lower() == 'up' else 'bad', 'LB 가상 서버', '%s %s' % (r[0], r[3]['v']), x['id'], 'vs')
+                        if r[0] == v.get('display_name'): add('ok' if str(r[3]['v']).lower() == 'up' else 'bad', 'LB virtual server', '%s %s' % (r[0], r[3]['v']), x['id'], 'vs')
                 except Exception as ex: add('unk', 'LB', str(ex))
             for m in po.get('members', [])[:16]:
-                mp = int(m.get('port') or port or 0); r = hc.get('%s:%s' % (m['ip_address'], mp)); st = r[2]['v'] if r else '상태 검사 정보 없음'
-                add('ok' if st == 'up' else 'bad' if r else 'unk', 'Pool 멤버', '%s:%s %s%s' % (m['ip_address'], mp, st, ' — ' + r[7] if r and st != 'up' else ''), lbx[0]['id'] if lbx else '', 'hc')
+                mp = int(m.get('port') or port or 0); r = hc.get('%s:%s' % (m['ip_address'], mp)); st = r[2]['v'] if r else 'No health check information'
+                add('ok' if st == 'up' else 'bad' if r else 'unk', 'Pool member', '%s:%s %s%s' % (m['ip_address'], mp, st, ' — ' + r[7] if r and st != 'up' else ''), lbx[0]['id'] if lbx else '', 'hc')
                 M = t.locate(m['ip_address']); e2 = 'host %s and tcp port %d' % (m['ip_address'], mp) if mp else 'host %s' % m['ip_address']
-                hop('dst', M.get('vm') or m['ip_address'], '%s:%s · %s' % (m['ip_address'], mp, M.get('host', '?')), [M.get('vnic')], e2); pt(svc[0]['id'] if svc else '', e2); endpoint(M, 'Pool 멤버', e2)
-            if not po.get('members'): add('unk', 'LB Pool', '고정 멤버가 없습니다(Group 멤버이거나 Pool 미지정)')
-            add('info', 'LB', 'LB를 지나면 주소가 바뀌므로 앞 구간과 서버 구간의 필터를 따로 잡았습니다')
+                hop('dst', M.get('vm') or m['ip_address'], '%s:%s · %s' % (m['ip_address'], mp, M.get('host', '?')), [M.get('vnic')], e2); pt(svc[0]['id'] if svc else '', e2); endpoint(M, 'Pool member', e2)
+            if not po.get('members'): add('unk', 'LB Pool', 'No static members (Group members or no pool)')
+            add('info', 'LB', 'LB changes the addresses, so the client side and server side have separate filters')
             return finish(f, t, hops, chk, pts, A, jobs, bg)
     if B.get('seg') or B.get('vm'):
         g1, g2 = A.get('gw'), B.get('gw')
-        if A.get('seg') and A.get('seg') == B.get('seg'): hop('sw', B['seg'], '같은 세그먼트 · L2', (), leg)
+        if A.get('seg') and A.get('seg') == B.get('seg'): hop('sw', B['seg'], 'Same segment · L2', (), leg)
         elif ext and g2: north(leg, g2)
         elif g1 and not g2: north(leg, g1)
-        elif g1 and g1 == g2: hop('T1' if '/tier-1s/' in g1 else 'T0', t.names.get(g1), '같은 게이트웨이 · 호스트에서 분산 라우팅', (), leg)
+        elif g1 and g1 == g2: hop('T1' if '/tier-1s/' in g1 else 'T0', t.names.get(g1), 'Same gateway · distributed routing on the host', (), leg)
         elif g1 and g2:
             for g in (g1, g2):
-                l = t.lifs(g, ('uplink',)) if '/tier-1s/' in g else []; hop('T1' if '/tier-1s/' in g else 'T0', t.names.get(g), 'Active %s' % l[0]['edge_name'] if l else '분산 라우팅', [x['id'] for x in l], leg); [pt(x['id'], leg) for x in l]; [gfw(x, leg) for x in l]
-        hop('dst', B.get('vm') or final, '%s · %s' % (final, B.get('seg') or '물리/비 NSX'), [B.get('vnic')], leg)
-        if not B.get('vm'): add('warn', 'Destination', '세그먼트 %s 대역이지만 이 IP를 가진 VM을 찾지 못했습니다' % B.get('seg'))
+                l = t.lifs(g, ('uplink',)) if '/tier-1s/' in g else []; hop('T1' if '/tier-1s/' in g else 'T0', t.names.get(g), 'Active %s' % l[0]['edge_name'] if l else 'Distributed routing', [x['id'] for x in l], leg); [pt(x['id'], leg) for x in l]; [gfw(x, leg) for x in l]
+        hop('dst', B.get('vm') or final, '%s · %s' % (final, B.get('seg') or 'Physical / non-NSX'), [B.get('vnic')], leg)
+        if not B.get('vm'): add('warn', 'Destination', 'The address is in segment %s but no VM has this IP' % B.get('seg'))
         endpoint(B, 'Destination', leg)
         for u in B.get('uplinks', [])[:2]: pt(u, leg)
     else:
         if not B.get('dnat') and A.get('gw'): north(leg, A['gw'])
-        hop('dst', final, 'NSX 외부', (), leg); add('info', 'Destination', ('DNAT 다음 주소 %s는 NSX의 VM이나 VIP가 아닙니다. Avi 등 다른 LB의 VIP라면 그 장비에서 이어서 확인해야 합니다' if B0.get('dnat') else '%s는 NSX에 없는 주소입니다. T0 uplink 바깥은 물리 네트워크에서 확인해야 합니다') % final)
+        hop('dst', final, 'Outside NSX', (), leg); add('info', 'Destination', ('%s after DNAT is not an NSX VM or VIP. If it is a VIP of another LB such as Avi, continue on that device' if B0.get('dnat') else '%s does not exist in NSX. Check the physical network beyond the T0 uplink') % final)
         snat = [n for n in t.nat if n.get('enabled', True) and n.get('action') == 'SNAT' and n.get('source_network') and inside(src, n['source_network'])]
-        for n in snat: add('info', 'SNAT', '%s → %s (%s). T0 uplink에서는 바뀐 주소로 보입니다' % (src, n.get('translated_network'), n.get('display_name')))
+        for n in snat: add('info', 'SNAT', '%s → %s (%s). The translated address is seen on the T0 uplink' % (src, n.get('translated_network'), n.get('display_name')))
     return finish(f, t, hops, chk, pts, A, jobs, bg)
 
 
@@ -366,39 +370,43 @@ def finish(f, t, hops, chk, pts, A, jobs, bg):
     for i, e in pts:
         if e not in mg.setdefault(i, []): mg[i].append(e)
     pts = [(i, v[0] if len(v) == 1 else ' or '.join('(%s)' % z for z in v)) for i, v in mg.items()]
-    def nm(i): x = f.idx[i.split('#')[0]]; s = i.partition('#')[2]; return ('%s / %s / %s' % (x['edge_name'], x['router'], x['name']) if x['kind'] == 'lif' else '%s.%s%s' % (x['vm'], x['name'], {'pre': ' (DFW 전)', 'post': ' (DFW 후)'}.get(s, '')) if x['kind'] == 'vnic' else '%s / %s' % (x.get('host_name'), x['name']))
+    def nm(i): x = f.idx[i.split('#')[0]]; s = i.partition('#')[2]; return ('%s / %s / %s' % (x['edge_name'], x['router'], x['name']) if x['kind'] == 'lif' else '%s.%s%s' % (x['vm'], x['name'], {'pre': ' (before DFW)', 'post': ' (after DFW)'}.get(s, '')) if x['kind'] == 'vnic' else '%s / %s' % (x.get('host_name'), x['name']))
     o = {'bad': 0, 'warn': 1, 'unk': 2, 'info': 3, 'ok': 4}
     return {'hops': hops, 'checks': sorted(chk, key=lambda c: o[c['sev']]), 'points': [{'id': i, 'expr': e, 'name': nm(i)} for i, e in pts], 'trace': bool(A.get('port'))}
 
 
-def tep_mtu(f, size):
+def tep_mtu(f, size, src=None, dst=None):
     size = int(size)
-    if not 500 <= size <= 8972: raise ValueError('크기는 500~8972입니다')
+    if not 500 <= size <= 8972: raise ValueError('The size must be 500 to 8972')
     ep, jobs = {}, []
     for h in f.tree_['hosts']:
-        if h.get('error') or h.get('nossh'): continue
+        if h.get('error') or h.get('nossh') or h.get('lazy') and not src: continue
+        if src and h['id'] not in src and h['id'] not in (dst or ()): continue
+        if h.get('lazy'): f.load_host(h)
         for l in f.ssh('host', h['ip']).run('esxcfg-vmknic -l').splitlines():
             m = re.match(r'(vmk\d+)\s.*IPv4\s+(\d+\.\d+\.\d+\.\d+)\s.*\s(\d{4})\s+\d+\s+true\s+\S+\s+vxlan', l)
             if m: ep.setdefault(h['name'], []).append((h['ip'], m.group(1), m.group(2), int(m.group(3))))
     edges = {}
     for e in f.tree_['edges']:
-        if e.get('error'): continue
+        if e.get('error') or dst and e['id'] not in dst: continue
         for t in js(f.cli(e['ip'], 'get tunnel-ports | json')): edges[t.get('local-vtep-ip')] = e['name']
     tg = [(x[2], n) for n, v in ep.items() for x in v] + [(i, n) for i, n in edges.items() if i]
+    sn = {h['name'] for h in f.tree_['hosts'] if not src or h['id'] in src}; dn_ = {x['name'] for k in ('hosts', 'edges') for x in f.tree_[k] if not dst or x['id'] in dst}
     for n, v in ep.items():
-        for ip, vmk, a, mtu in v: jobs += [(n, ip, vmk, a, mtu, d, dn) for d, dn in tg if d != a and dn != n]
+        if n not in sn: continue
+        for ip, vmk, a, mtu in v: jobs += [(n, ip, vmk, a, mtu, d, dn) for d, dn in tg if d != a and dn != n and dn in dn_]
     def one(j):
         n, ip, vmk, a, mtu, d, dn = j; o = f.ssh('host', ip).run('vmkping ++netstack=vxlan -d -s %d -c 3 -i 0.2 -W 1 -I %s %s 2>&1' % (size, vmk, d), timeout=20); m = re.search(r'(\d+) packets transmitted, (\d+) packets received', o); r = re.search(r'min/avg/max = \S+?/([\d.]+)', o); good = m and m.group(1) == m.group(2)
-        return [n, vmk, a, dn, d, mtu, {'!': 'ok' if good else 'bad', 'v': '통과' if good else '실패'}, float(r.group(1)) if r else '', '' if good else (re.search(r'(Message too long|.*error.*)', o) or [m.group(0) if m else o.strip()[:80]])[0]]
-    if len(jobs) > 400: raise ValueError('조합이 %d개라 너무 많습니다' % len(jobs))
+        return [n, vmk, a, dn, d, mtu, {'!': 'ok' if good else 'bad', 'v': 'Pass' if good else 'Failed'}, float(r.group(1)) if r else '', '' if good else (re.search(r'(Message too long|.*error.*)', o) or [m.group(0) if m else o.strip()[:80]])[0]]
+    if len(jobs) > 400: raise ValueError('Too many combinations (%d)' % len(jobs))
     with cf.ThreadPoolExecutor(8) as p: rows = list(p.map(one, jobs))
     rows.sort(key=lambda r: r[6]['!'] == 'ok')
-    return V.T(['호스트', 'vmk', 'Source TEP', '상대', 'Destination TEP', 'vmk MTU', '결과', '평균 RTT(ms)', '오류'], rows, (5, 7), 'ICMP 데이터 %d바이트 + 헤더 28바이트 = %d바이트, DF 설정. Edge TEP에서 시작하는 방향은 시험하지 않습니다' % (size, size + 28))
+    return V.T(['Hosts', 'vmk', 'Source TEP', 'Peer', 'Destination TEP', 'vmk MTU', 'Result', 'Avg RTT (ms)', 'Error'], rows, (5, 7), 'ICMP data %d bytes + headers 28 bytes = %d bytes, DF set. The direction that starts at Edge TEPs is not tested' % (size, size + 28))
 
 
 def traceflow(f, q):
     src, dst = str(ipa.ip_address(q['src'].strip())), str(ipa.ip_address(q['dst'].strip())); t = f.topo(); A, B = t.locate(src), t.locate(dst); proto = q.get('proto', 'tcp')
-    if not A.get('port'): raise ValueError('Source IP는 NSX 세그먼트에 붙은 VM이어야 합니다')
+    if not A.get('port'): raise ValueError('The source IP must belong to a VM on an NSX segment')
     th = {'tcp': {'tcp_header': {'src_port': 40000, 'dst_port': int(q.get('port') or 80), 'tcp_flags': 2}}, 'udp': {'udp_header': {'src_port': 40000, 'dst_port': int(q.get('port') or 53)}}, 'icmp': {'icmp_echo_request_header': {'id': 1, 'sequence': 1}}}[proto]
     mac = B['mac'] if B.get('mac') and B.get('seg') and B['seg'] == A.get('seg') else A.get('gwmac', '02:50:56:56:44:52'); tid = 'nsx-ts-' + secrets.token_hex(6); p = '/policy/api/v1/infra/traceflows/' + tid
     body = {'source_id': A['port'], 'timeout': 10, 'is_transient': True, 'packet': {'resource_type': 'FieldsPacketData', 'transport_type': 'UNICAST', 'routed': True, 'frame_size': 128, 'eth_header': {'src_mac': A['mac'], 'dst_mac': mac}, 'ip_header': {'src_ip': src, 'dst_ip': dst, 'protocol': {'tcp': 6, 'udp': 17, 'icmp': 1}[proto], 'ttl': 64}, 'transport_header': th}}
@@ -415,9 +423,9 @@ def traceflow(f, q):
             if ' 404 ' not in str(e): raise
     rows = []
     for n, x in enumerate(o, 1):
-        k = x.get('resource_type', '').replace('TraceflowObservation', '').replace('Policy', ''); rows.append([n, {'!': 'bad' if 'Dropped' in k else 'ok' if 'Delivered' in k else '', 'v': k}, x.get('transport_node_name'), x.get('component_type'), x.get('component_name', ''), x.get('reason') or x.get('arp_fail_reason') or (('룰 %s' % x['acl_rule_id']) if x.get('acl_rule_id') else '')])
-    v = V.T(['순서', '결과', '노드', '구성 요소', '이름', '사유 · 룰'], rows, (0,), 'NSX가 만든 시험 패킷이며 실제 트래픽이 아닙니다')
-    d = [r for r in rows if r[1]['!'] == 'bad']; g = [r for r in rows if r[1]['!'] == 'ok']; v['verdict'] = {'sev': 'bad' if d else 'ok' if g else 'unk', 'msg': '%s의 %s %s에서 버려짐: %s' % (d[0][2], d[0][3], d[0][4], d[0][5]) if d else '목적지까지 전달됨' if g else '전달도 차단도 관찰되지 않음'}
+        k = x.get('resource_type', '').replace('TraceflowObservation', '').replace('Policy', ''); rows.append([n, {'!': 'bad' if 'Dropped' in k else 'ok' if 'Delivered' in k else '', 'v': k}, x.get('transport_node_name'), x.get('component_type'), x.get('component_name', ''), x.get('reason') or x.get('arp_fail_reason') or (('Rule %s' % x['acl_rule_id']) if x.get('acl_rule_id') else '')])
+    v = V.T(['Order', 'Result', 'Node', 'Component', 'Name', 'Reason · Rule'], rows, (0,), 'This is a test packet created by NSX, not real traffic')
+    d = [r for r in rows if r[1]['!'] == 'bad']; g = [r for r in rows if r[1]['!'] == 'ok']; v['verdict'] = {'sev': 'bad' if d else 'ok' if g else 'unk', 'msg': 'Dropped at %s, %s %s: %s' % (d[0][2], d[0][3], d[0][4], d[0][5]) if d else 'Delivered to destination' if g else 'Neither delivery nor drop was observed'}
     return v
 
 
@@ -443,11 +451,11 @@ def tcp(path):
     rows = []
     for k, s in F.items():
         c = s['cli'] or k[0]; d = k[1] if k[0] == c else k[0]; p = []
-        if s['syn'] is not None and s['sa'] is None and not s['rst']: p.append('SYN 응답 없음')
-        if s['synret']: p.append('SYN 재전송 %d' % s['synret'])
-        if s['ret']: p.append('재전송 %d' % s['ret'])
+        if s['syn'] is not None and s['sa'] is None and not s['rst']: p.append('No SYN response')
+        if s['synret']: p.append('SYN retrans %d' % s['synret'])
+        if s['ret']: p.append('Retrans %d' % s['ret'])
         if s['rst']: p.append('RST %d (%s)' % (s['rst'], s['rstby']))
         if s['zero']: p.append('Zero Window %d' % s['zero'])
         rows.append(['%s:%s' % c, '%s:%s' % d, s['n'], s['by'], round(s['t1'] - s['t0'], 3), round((s['sa'] - s['syn']) * 1000, 2) if s['syn'] is not None and s['sa'] is not None else '', {'!': 'bad', 'v': ', '.join(p)} if p else ''])
     rows.sort(key=lambda r: (not r[6], -r[2])); bad = sum(1 for r in rows if r[6])
-    return V.T(['Client', 'Server', '패킷', '바이트', '지속(초)', 'SYN→SYN/ACK(ms)', '이상'], rows[:500], (2, 3, 4, 5), 'TCP 흐름 %d개 중 이상이 보인 흐름 %d개. 재전송은 같은 순번의 데이터가 다시 잡힌 수라서 uplink처럼 같은 패킷이 두 번 지나는 지점에서는 실제보다 많을 수 있습니다' % (len(rows), bad))
+    return V.T(['Client', 'Server', 'Packets', 'Bytes', 'Duration (s)', 'SYN→SYN/ACK(ms)', 'Issues'], rows[:500], (2, 3, 4, 5), 'Of %d TCP flows, %d show issues. Retransmissions count data captured again with the same sequence, so points such as an uplink where the same packet passes twice can show more than the actual number' % (len(rows), bad))

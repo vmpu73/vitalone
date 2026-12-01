@@ -42,7 +42,7 @@ class Store:
 
     def set_user(self, name, pw, role, must=0):
         n = (self.get('settings') or {}).get('pw_min', 10)
-        if role not in ROLES or len(pw) < n or not name: raise ValueError('역할이 올바르지 않거나 암호가 %d자보다 짧습니다' % n)
+        if role not in ROLES or len(pw) < n or not name: raise ValueError('Invalid role, or the password is shorter than %d characters' % n)
         s = secrets.token_hex(16)
         self.q('insert into user(name,hash,role,must) values(?,?,?,?) on conflict(name) do update set hash=excluded.hash, role=excluded.role, must=excluded.must', name, s + '$' + self._h(pw, s), role, must)
         self.kick(name)
@@ -55,10 +55,10 @@ class Store:
         """권한, 사용 중지, 삭제. 사용할 수 있는 관리자가 한 명도 남지 않는 변경은 막는다."""
         with self.lock:
             u = next((x for x in self.users() if x['name'] == name), None)
-            if not u: raise ValueError('없는 계정입니다')
-            if 'role' in k and k['role'] not in ROLES: raise ValueError('역할이 올바르지 않습니다')
+            if not u: raise ValueError('Account not found')
+            if 'role' in k and k['role'] not in ROLES: raise ValueError('Invalid role')
             n = dict(u, **k)
-            if u['role'] == 'admin' and not u['off'] and (k.get('delete') or n['off'] or n['role'] != 'admin') and not any(x['role'] == 'admin' and not x['off'] for x in self.users() if x['name'] != name): raise ValueError('마지막 관리자는 바꾸거나 지울 수 없습니다')
+            if u['role'] == 'admin' and not u['off'] and (k.get('delete') or n['off'] or n['role'] != 'admin') and not any(x['role'] == 'admin' and not x['off'] for x in self.users() if x['name'] != name): raise ValueError('The last administrator cannot be changed or deleted')
             if k.get('delete'): self.q('delete from user where name=?', name)
             else: self.q('update user set role=?, off=? where name=?', n['role'], int(bool(n['off'])), name)
             self.kick(name)
@@ -66,13 +66,13 @@ class Store:
     def login(self, name, pw, ip):
         key = (name, ip); n, until = self.fails.get(key, (0, 0))
         if until > time.time():
-            raise PermissionError('로그인 실패가 반복되어 잠겼습니다. 잠시 뒤 다시 시도하십시오')
+            raise PermissionError('Locked after repeated failed logins. Try again later')
         r = self.q('select * from user where name=?', name)
         salt, h = r[0]['hash'].split('$') if r else ('00' * 16, '')
         if not hmac.compare_digest(self._h(pw, salt), h):
             c = self.get('settings') or {}; m = c.get('lock_n', 5); n += 1; self.fails[key] = (0 if n >= m else n, time.time() + 60 * c.get('lock_min', 5) if n >= m else 0)
-            raise PermissionError('계정 또는 암호가 맞지 않습니다')
-        if r[0]['off']: raise PermissionError('사용이 중지된 계정입니다')
+            raise PermissionError('Incorrect username or password')
+        if r[0]['off']: raise PermissionError('This account is disabled')
         self.fails.pop(key, None); self.q('update user set last=? where name=?', time.time(), name); t = secrets.token_urlsafe(32)
         self.sessions[t] = {'name': name, 'role': r[0]['role'], 'must': r[0]['must'], 'exp': time.time() + 3600 * (self.get('settings') or {}).get('session_h', 8)}
         return t
@@ -98,4 +98,4 @@ class Store:
         if not r:
             self.q('insert into hostkey values(?,?)', host, fp)
         elif r[0]['fp'] != fp:
-            raise RuntimeError('%s의 SSH 호스트 키가 바뀌었습니다. 설정에서 확인 후 초기화하십시오' % host)
+            raise RuntimeError('The SSH host key of %s has changed. Verify it and reset the key in Integrations' % host)

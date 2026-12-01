@@ -8,14 +8,14 @@ _edge_lock = threading.Lock()
 
 def check_expr(e):
     e = ' '.join((e or '').split())
-    if len(e) > 1500 or not EXPR.match(e) or e.startswith('-'): raise ValueError('필터에 쓸 수 없는 문자가 있습니다')
+    if len(e) > 1500 or not EXPR.match(e) or e.startswith('-'): raise ValueError('The filter contains characters that are not allowed')
     if e:
         e = re.sub(r'(?<![\w.])(?<!host )(?<!net )(?<!src )(?<!dst )(\d+\.\d+\.\d+\.\d+)(/\d+)?', lambda m: ('net ' if m.group(2) else 'host ') + m.group(0), e)
-        if not shutil.which('tcpdump'): raise ValueError('필터 검사 도구(tcpdump)가 없습니다')
+        if not shutil.which('tcpdump'): raise ValueError('The filter validator (tcpdump) is missing')
         with tempfile.NamedTemporaryFile() as t:       # 빈 pcap에 필터를 걸어 문법만 본다(권한이 필요 없음)
             t.write(b'\xd4\xc3\xb2\xa1\x02\x00\x04\x00' + bytes(8) + b'\x00\x00\x04\x00\x01\x00\x00\x00'); t.flush()
             r = subprocess.run(['tcpdump', '-r', t.name, e], capture_output=True, timeout=8)
-        if r.returncode: raise ValueError('필터 문법 오류: ' + r.stderr.decode(errors='replace').strip()[-200:])
+        if r.returncode: raise ValueError('Filter syntax error: ' + r.stderr.decode(errors='replace').strip()[-200:])
     return e
 
 
@@ -37,24 +37,24 @@ class Captures:
 
     def start(self, who, ids, expr, secs, snap=256):
         fab = self.fab(); secs = int(secs); snap = int(snap)
-        if snap not in (256, 1600, 65535): raise ValueError('패킷 저장 크기가 올바르지 않습니다')
+        if snap not in (256, 1600, 65535): raise ValueError('Invalid snap length')
         per = [(i, None) if isinstance(i, str) else (str(i['id']), i.get('expr')) for i in ids]
-        if not 1 <= len(per) <= MAXP: raise ValueError('캡처 지점은 1~%d개입니다' % MAXP)
-        if not 1 <= secs <= MAXS: raise ValueError('캡처 시간은 1~%d초입니다' % MAXS)
-        if len(self.run) >= ff.L['caps']: raise ValueError('이 크기(%s)에서 동시에 실행할 수 있는 캡처는 %d건입니다' % (ff.L['name'], ff.L['caps']))
-        if shutil.disk_usage(self.dir).free < len(per) * MAXB + (1 << 30): raise ValueError('저장 공간이 부족합니다')
+        if not 1 <= len(per) <= MAXP: raise ValueError('Select 1 to %d capture points' % MAXP)
+        if not 1 <= secs <= MAXS: raise ValueError('The capture duration must be 1 to %d seconds' % MAXS)
+        if len(self.run) >= ff.L['caps']: raise ValueError('This size (%s) allows %d concurrent captures' % (ff.L['name'], ff.L['caps']))
+        if shutil.disk_usage(self.dir).free < len(per) * MAXB + (1 << 30): raise ValueError('Not enough storage space')
         self.prune(); expr = check_expr(expr); pts = []
         for i, pe in per:
             base, _, stage = i.partition('#'); x = fab.idx.get(base)
-            if not x or x['kind'] not in ('lif', 'pport', 'vmnic', 'vmk', 'vnic'): raise ValueError('캡처할 수 없는 대상입니다')
-            if x['kind'] == 'vnic' and stage in ('pre', 'post') and not x.get('filter'): raise ValueError('%s에는 DFW 필터가 없습니다' % x.get('vm'))
-            if x['kind'] in ('lif', 'pport') and int(x['ver'].split('.')[0]) >= 9: raise ValueError('NSX %s Edge는 이 방식의 캡처가 확인되지 않았습니다(9.1.1에서 tcpdump 비정상 종료)' % x['ver'])
+            if not x or x['kind'] not in ('lif', 'pport', 'vmnic', 'vmk', 'vnic'): raise ValueError('This object cannot be captured')
+            if x['kind'] == 'vnic' and stage in ('pre', 'post') and not x.get('filter'): raise ValueError('%s has no DFW filter' % x.get('vm'))
+            if x['kind'] in ('lif', 'pport') and int(x['ver'].split('.')[0]) >= 9: raise ValueError('Capture on NSX %s Edge is not verified with this method (tcpdump crashes on 9.1.1)' % x['ver'])
             nm = {'lif': '%s / %s / %s' % (x.get('edge_name'), x.get('router'), x['name']), 'pport': '%s / %s' % (x.get('edge'), x['name']), 'vnic': '%s.%s' % (x.get('vm'), x['name'])}.get(x['kind'], '%s / %s' % (x.get('host_name'), x['name']))
-            if x['kind'] == 'vnic': nm += {'pre': ' (DFW 전)', 'post': ' (DFW 후)'}.get(stage, ' (스위치 포트)')
-            warn = '이 Edge의 %s는 Standby입니다. 트래픽이 없을 수 있습니다' % x['router'] if x['kind'] == 'lif' and x['ha'] == 'Standby' else ''
+            if x['kind'] == 'vnic': nm += {'pre': ' (before DFW)', 'post': ' (after DFW)'}.get(stage, ' (switch port)')
+            warn = '%s on this Edge is Standby. There may be no traffic' % x['router'] if x['kind'] == 'lif' and x['ha'] == 'Standby' else ''
             pts.append({'id': i, 'name': nm, 'expr': check_expr(pe) if pe else expr, 'state': 'starting', 'bytes': 0, 'pkts': 0, 'warn': warn, 'edge': x.get('edge'), 'dev': x.get('edge') or x.get('host'), 'base': base, 'stage': stage, '_x': x, '_stage': stage})
         for ip in {p['edge'] for p in pts if p['edge']}:
-            if len([p for p in pts if p['edge'] == ip]) > 5: raise ValueError('Edge 하나에서 동시에 잡을 수 있는 지점은 5개입니다(%s)' % ip)
+            if len([p for p in pts if p['edge'] == ip]) > 5: raise ValueError('One Edge supports up to 5 concurrent capture points (%s)' % ip)
         cid = time.strftime('%Y%m%d-%H%M%S-') + secrets.token_hex(3)
         os.makedirs(os.path.join(self.dir, cid)); d = {'id': cid, 't': time.time(), 'who': who, 'expr': expr, 'secs': secs, 'snap': snap, 'state': 'running', 'points': pts, 'stop': False}
         self.run[cid] = d; self._save(d); self.store.audit(who, 'capture.start', id=cid, points=[p['name'] for p in pts], expr=expr, secs=secs)
@@ -101,10 +101,10 @@ class Captures:
                     for _ in range(10):
                         if 'span-%d' % sid in fab.ssh('edgeroot', ip).run('ls /sys/class/net'): return sid
                         time.sleep(.5)
-                    raise RuntimeError('span 생성 실패: ' + out.strip()[:120])
+                    raise RuntimeError('Failed to create span: ' + out.strip()[:120])
                 except Exception:
                     self._close(ip, sid, lif); raise
-        raise RuntimeError('비어 있는 캡처 세션이 없습니다')
+        raise RuntimeError('No free capture session')
 
     @staticmethod
     def _ports(fab, ip, sid):
@@ -114,7 +114,7 @@ class Captures:
         fab = self.fab(); p = self._ports(fab, ip, sid)
         if lif in p:
             fab.cli(ip, 'del capture session %d' % sid)
-            if lif in self._ports(fab, ip, sid): raise RuntimeError('span-%d 정리 실패 — Edge %s에서 직접 확인 필요' % (sid, ip))
+            if lif in self._ports(fab, ip, sid): raise RuntimeError('Failed to clean up span-%d. Check Edge %s directly' % (sid, ip))
         self.store.q('delete from span where edge=? and sid=?', ip, sid)
 
     def _one(self, d, n, p, fab, gate):
@@ -147,17 +147,17 @@ class Captures:
                     while ch.recv_stderr_ready(): log += ch.recv_stderr(4096).decode(errors='replace')
                     if b == b'': break
                     if b: fh.write(b); fh.flush(); p['bytes'] += len(b)
-                    if p['bytes'] > MAXB: err = '용량 상한(100 MB)에서 중단'; break
-                    if d['stop']: err = '사용자가 중지'; break
-                    if time.time() > end: err = '종료 시간 초과'; break
+                    if p['bytes'] > MAXB: err = 'Stopped at the size limit (100 MB)'; break
+                    if d['stop']: err = 'Stopped by user'; break
+                    if time.time() > end: err = 'Timed out while stopping'; break
             while ch.recv_stderr_ready(): log += ch.recv_stderr(4096).decode(errors='replace')
             rc = ch.recv_exit_status() if not err else None
             p['secs'] = round(time.time() - p['began'], 1); p['rc'] = rc
             for _ in analyzer.pcap_packets(path): p['pkts'] += 1
             m = re.search(r'(\d+) packets dropped by kernel', log); p['dropped'] = int(m.group(1)) if m else None
-            if p['bytes'] < 24: raise RuntimeError('캡처가 비정상 종료됨(pcap 머리글 없음) ' + log.strip()[-160:])
-            if not err and p['secs'] < secs * .8: raise RuntimeError('요청 %d초보다 빨리 끝남(%.1f초) %s' % (secs, p['secs'], log.strip()[-160:]))
-            p['state'] = 'done' if p['pkts'] else 'empty'; p['note'] = err or ('' if p['pkts'] else '패킷 0건')
+            if p['bytes'] < 24: raise RuntimeError('Capture ended abnormally (no pcap header) ' + log.strip()[-160:])
+            if not err and p['secs'] < secs * .8: raise RuntimeError('Ended before the requested %d seconds (%.1f s) %s' % (secs, p['secs'], log.strip()[-160:]))
+            p['state'] = 'done' if p['pkts'] else 'empty'; p['note'] = err or ('' if p['pkts'] else '0 packets')
         except Exception as ex:
             p['state'] = 'failed'; p['note'] = str(ex) or type(ex).__name__
         finally:
@@ -167,13 +167,13 @@ class Captures:
             if own: own.close()
             if sid:
                 try: self._close(x['edge'], sid, x['lif'])
-                except Exception as ex: p['note'] = (p.get('note') or '') + ' / 정리 확인 필요: %s' % ex
+                except Exception as ex: p['note'] = (p.get('note') or '') + ' / Cleanup needs review: %s' % ex
             self._save(d)
 
     @staticmethod
     def _kill_host(fab, x, p):
         # 채널을 닫으면 tcpdump-uw가 먼저 끝나고 pktcap-uw는 SIGPIPE 또는 timeout으로 끝난다.
-        p['note'] = (p.get('note') or '') + ' (호스트 프로세스는 남은 시간 안에 자동 종료)'
+        p['note'] = (p.get('note') or '') + ' (the host process ends automatically within the remaining time)'
 
     def get(self, cid):
         if cid in self.run: return self.public(self.run[cid])

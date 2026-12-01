@@ -1,12 +1,12 @@
 """Form factor — VM에 할당된 CPU와 메모리로 정해지고, 크기마다 한도가 다르다."""
 import os
 F = {  # 이름: vCPU, 메모리GB, 호스트, VM, Edge, T1, 세그먼트, VS, vCenter, 동시 실시간, 동시 캡처, 캡처 지점, 동시 로그인, 기록 GB, 권장 디스크 GB
-    'tiny': ('Tiny', 2, 4, 16, 500, 4, 50, 200, 200, 1, 6, 1, 6, 5, 2, 20),
-    'small': ('Small', 4, 8, 64, 2000, 10, 200, 1000, 2000, 3, 12, 2, 12, 15, 5, 20),
-    'medium': ('Medium', 8, 16, 256, 10000, 30, 500, 3000, 5000, 6, 24, 3, 12, 30, 20, 60),
-    'large': ('Large', 16, 32, 1000, 40000, 60, 1000, 5000, 10000, 10, 40, 4, 12, 60, 60, 150)}
+    'tiny': ('Tiny', 2, 4, 16, 500, 8, 50, 200, 200, 1, 6, 1, 6, 5, 2, 20),
+    'small': ('Small', 4, 8, 64, 2000, 40, 300, 1000, 2000, 3, 12, 2, 12, 15, 5, 20),
+    'medium': ('Medium', 8, 16, 256, 10000, 200, 1500, 5000, 8000, 6, 24, 3, 12, 30, 20, 60),
+    'large': ('Large', 16, 32, 1000, 40000, 1000, 5000, 20000, 30000, 10, 40, 4, 12, 60, 60, 150)}
 K = ('name', 'cpu', 'ram', 'hosts', 'vms', 'edges', 't1', 'segs', 'vs', 'vcs', 'live', 'caps', 'points', 'users', 'recgb', 'disk')
-T = {'hosts': '호스트', 'vms': 'VM', 'edges': 'Edge', 't1': 'T1 게이트웨이', 'segs': '세그먼트', 'vs': '가상 서버', 'vcs': 'vCenter'}
+T = {'hosts': 'Hosts', 'vms': 'VM', 'edges': 'Edge', 't1': 'T1 gateways', 'segs': 'Segments', 'vs': 'Virtual Servers', 'vcs': 'vCenter'}
 
 
 def detect():
@@ -29,4 +29,4 @@ def check(c):
     return over, hard
 
 
-def say(o): return ', '.join('%s %s개(한도 %s)' % (T[k], format(n, ','), format(m, ',')) for k, n, m in o)
+def say(o): return ', '.join('%s %s (limit %s)' % (T[k], format(n, ','), format(m, ',')) for k, n, m in o)

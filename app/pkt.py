@@ -11,20 +11,23 @@ def _lim():
 
 
 def run(args, timeout=60, cap=64 << 20):
-    if not TS: raise ValueError('이 어플라이언스에 패킷 해석 엔진(tshark)이 없습니다. 새 OVA로 배포하십시오')
+    if not TS: raise ValueError('This appliance has no packet decoder (tshark). Deploy the new OVA')
     with SLOT, tempfile.TemporaryFile() as o, tempfile.TemporaryFile() as e:
         try: r = subprocess.run([TS] + ([] if args[0] in ('-G', '-v') else ['-n']) + args, stdout=o, stderr=e, stdin=subprocess.DEVNULL, timeout=timeout, preexec_fn=_lim, env={'HOME': HOME, 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
-        except subprocess.TimeoutExpired: raise ValueError('분석이 %d초 안에 끝나지 않았습니다. 필터로 범위를 좁히십시오' % timeout)
+        except subprocess.TimeoutExpired: raise ValueError('The analysis did not finish within %d seconds. Narrow the range with a filter' % timeout)
         e.seek(0); err = e.read(4000).decode(errors='replace'); o.seek(0); t = o.read(cap).decode(errors='replace')
         if r.returncode and not t:
-            m = [l for l in err.splitlines() if l.strip() and 'Running as' not in l]; raise ValueError('필터 또는 파일 오류: ' + (' '.join(m)[:300] or '알 수 없는 오류'))
+            m = [l for l in err.splitlines() if l.strip() and 'Running as' not in l]; raise ValueError('Filter or file error: ' + (' '.join(m)[:300] or 'Unknown error'))
         return t
 
 
 def flt(f):
     f = (f or '').strip()
-    if len(f) > 1000 or '\n' in f or '\0' in f: raise ValueError('표시 필터가 올바르지 않습니다')
+    if len(f) > 1000 or '\n' in f or '\0' in f: raise ValueError('Invalid display filter')
     return ['-Y', f] if f else []
+
+
+def check(path, f): run(['-r', path, '-c', '1'] + flt(f), 15)
 
 
 def cols():
@@ -82,9 +85,9 @@ def lst(path, q):
 
 def detail(path, no):
     no = int(no)
-    if not 1 <= no <= 10_000_000: raise ValueError('패킷 번호가 올바르지 않습니다')
+    if not 1 <= no <= 10_000_000: raise ValueError('Invalid packet number')
     x = ET.fromstring(run(['-r', path, '-c', str(no), '-Y', 'frame.number==%d' % no, '-T', 'pdml'], 90)); p = x.find('packet')
-    if p is None: raise ValueError('없는 패킷입니다')
+    if p is None: raise ValueError('Packet not found')
     def node(e):
         s = e.get('showname') or e.get('show') or e.get('name') or ''
         return {'t': s, 'n': e.get('name', ''), 'v': e.get('show', ''), 'p': int(e.get('pos') or 0), 's': int(e.get('size') or 0), 'c': [node(c) for c in e if c.get('hide') != 'yes' and (c.get('name') or c.get('show') or len(c))]}
@@ -107,7 +110,7 @@ def table(t):
 
 def stats(path, k, f, RR=None):
     f = (f or '').strip(); flt(f); z = ',' + f if f else ''
-    if k in ('tcp', 'udp', 'ip', 'eth'): return {'cols': ['주소 A', '주소 B', '패킷', '크기', 'A → B 패킷', 'A → B 크기', 'B → A 패킷', 'B → A 크기', '시작(초)', '기간(초)'], 'rows': table(run(['-r', path, '-q', '-z', 'conv,%s%s' % (k, z)], 90)), 'num': [2, 4, 6, 8, 9]}
+    if k in ('tcp', 'udp', 'ip', 'eth'): return {'cols': ['Address A', 'Address B', 'Packets', 'Size', 'A → B packets', 'A → B size', 'B → A packets', 'B → A size', 'Start (s)', 'Duration (s)'], 'rows': table(run(['-r', path, '-q', '-z', 'conv,%s%s' % (k, z)], 90)), 'num': [2, 4, 6, 8, 9]}
     if k == 'ep':
         d = {}
         for r in rows(path, f):
@@ -116,7 +119,7 @@ def stats(path, k, f, RR=None):
                 if re.match(r'^[\d.]+$|^[0-9a-f:]+:[0-9a-f:]+$', x):
                     e = d.setdefault(x, [0] * 6); e[0] += 1; e[1] += n; e[2 if s else 4] += 1; e[3 if s else 5] += n
         o = [[k] + v for k, v in d.items()]
-        return {'cols': ['주소', '패킷', '바이트', '송신 패킷', '송신 바이트', '수신 패킷', '수신 바이트'], 'rows': o, 'num': [1, 2, 3, 4, 5, 6]}
+        return {'cols': ['Address', 'Packets', 'Bytes', 'Tx packets', 'Tx bytes', 'Rx packets', 'Rx bytes'], 'rows': o, 'num': [1, 2, 3, 4, 5, 6]}
     if k == 'phs':
         o = []
         for l in run(['-r', path, '-q', '-z', 'io,phs%s' % z], 90).splitlines():
@@ -128,18 +131,18 @@ def stats(path, k, f, RR=None):
         for l in run(['-r', path, '-q', '-z', 'expert%s' % z], 90).splitlines():
             m = re.match(r'^(Errors|Warns|Notes|Chats)', l); sev = m.group(1) if m else sev
             m = re.match(r'^\s+(\d+)\s+(\S+)\s+(\S+)\s+(.+)', l)
-            if m: o.append([{'Errors': '오류', 'Warns': '경고', 'Notes': '참고', 'Chats': '정보'}.get(sev, sev), int(m.group(1)), m.group(2), m.group(3), m.group(4)])
-        return {'cols': ['심각도', '건수', '분류', '프로토콜', '내용'], 'rows': o, 'num': [1]}
+            if m: o.append([{'Errors': 'Error', 'Warns': 'Warning', 'Notes': 'Info', 'Chats': 'Chat'}.get(sev, sev), int(m.group(1)), m.group(2), m.group(3), m.group(4)])
+        return {'cols': ['Severity', 'Count', 'Group', 'Protocol', 'Details'], 'rows': o, 'num': [1]}
     if k == 'io':
         R = RR or rows(path, f); d, bad = collections.Counter(), collections.Counter(); b = collections.Counter(); w = max([float(r[1] or 0) for r in R] or [1]); st = next(s for s in (.1, .5, 1, 2, 5, 10) if w / s <= 600 or s == 10)
         for r in R:
             t = int(float(r[1] or 0) / st); d[t] += 1; b[t] += int(r[6] or 0); bad[t] += bool(r[11])
         n = int(w / st) + 1; return {'step': st, 'pk': [d[i] for i in range(n)], 'by': [b[i] for i in range(n)], 'bad': [bad[i] for i in range(n)]}
-    raise ValueError('없는 통계입니다')
+    raise ValueError('Unknown statistic')
 
 
 def follow(path, proto, sid):
-    if proto not in ('tcp', 'udp', 'http', 'tls'): raise ValueError('따라갈 수 없는 프로토콜입니다')
+    if proto not in ('tcp', 'udp', 'http', 'tls'): raise ValueError('This protocol cannot be followed')
     t = run(['-r', path, '-q', '-z', 'follow,%s,raw,%d' % (proto, int(sid))], 90); a = re.search(r'Node 0: (\S+)', t); b = re.search(r'Node 1: (\S+)', t); o, n = [], 0
     for l in t.splitlines():
         m = re.match(r'^(\t?)([0-9a-f]{2,})$', l)
@@ -167,6 +170,6 @@ def mstats(files, names, k, f):
     o = None
     for n, p in files:
         s = stats(p, k, f)
-        if not o: o = {'cols': ['지점'] + s['cols'], 'rows': [], 'num': [v + 1 for v in s['num']]}
+        if not o: o = {'cols': ['Point'] + s['cols'], 'rows': [], 'num': [v + 1 for v in s['num']]}
         o['rows'] += [['%d. %s' % (n + 1, names[n])] + r for r in s['rows']]
     return o
