@@ -179,7 +179,7 @@ class Fabric:
                     if len(w) == 3 and w[1] == ip and w[0] == {'edge2': 'edge'}.get(kind, kind): p = w[2]
                 m = self.mem.get((kind.replace('edge2', 'edge'), ip)) or self.mem.get((kind.replace('edge2', 'edge'), '*'))
                 if m and m[2] > time.time(): u, p = m[0], m[1]
-                if not p: raise RuntimeError('The %s password is not set' % kind)
+                if not p: raise RuntimeError('%s login required' % {'edge': 'Edge CLI', 'edge2': 'Edge CLI', 'edgeroot': 'Edge root', 'host': 'ESX root'}[kind])
                 self.conns[(kind, ip)] = SSH(self.store, ip, u, p)
             return self.conns[(kind, ip)]
 
