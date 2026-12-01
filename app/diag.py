@@ -331,7 +331,7 @@ def diagnose(f, q):
                 mp = int(m.get('port') or port or 0); r = hc.get('%s:%s' % (m['ip_address'], mp)); st = r[2]['v'] if r else 'No health check information'
                 add('ok' if st == 'up' else 'bad' if r else 'unk', 'Pool member', '%s:%s %s%s' % (m['ip_address'], mp, st, ' — ' + r[7] if r and st != 'up' else ''), lbx[0]['id'] if lbx else '', 'hc')
                 M = t.locate(m['ip_address']); e2 = 'host %s and tcp port %d' % (m['ip_address'], mp) if mp else 'host %s' % m['ip_address']
-                hop('dst', M.get('vm') or m['ip_address'], '%s:%s · %s' % (m['ip_address'], mp, M.get('host', '?')), [M.get('vnic')], e2); pt(svc[0]['id'] if svc else '', e2); endpoint(M, 'Pool member', e2)
+                hop('dst', M.get('vm') or m['ip_address'], '%s:%s · %s' % (m['ip_address'], mp, M.get('host', '?')), [M.get('vnic')], e2); pt(svc[0]['id'] if svc else '', e2); endpoint(M, 'Pool member %s' % (M.get('vm') or m['ip_address']), e2)
             if not po.get('members'): add('unk', 'LB Pool', 'No static members (Group members or no pool)')
             add('info', 'LB', 'LB changes the addresses, so the client side and server side have separate filters')
             return finish(f, t, hops, chk, pts, A, jobs, bg)
@@ -398,6 +398,8 @@ def tep_mtu(f, size, src=None, dst=None):
     def one(j):
         n, ip, vmk, a, mtu, d, dn = j; o = f.ssh('host', ip).run('vmkping ++netstack=vxlan -d -s %d -c 3 -i 0.2 -W 1 -I %s %s 2>&1' % (size, vmk, d), timeout=20); m = re.search(r'(\d+) packets transmitted, (\d+) packets received', o); r = re.search(r'min/avg/max = \S+?/([\d.]+)', o); good = m and m.group(1) == m.group(2)
         return [n, vmk, a, dn, d, mtu, {'!': 'ok' if good else 'bad', 'v': 'Pass' if good else 'Failed'}, float(r.group(1)) if r else '', '' if good else (re.search(r'(Message too long|.*error.*)', o) or [m.group(0) if m else o.strip()[:80]])[0]]
+    if not ep: raise ValueError('No source host could be read. The test needs ESX root login on at least one NSX-prepared host (Integrations > Credentials, or Root login in Collection status)')
+    if not jobs: raise ValueError('No TEP pairs to test for this selection')
     if len(jobs) > 400: raise ValueError('Too many combinations (%d)' % len(jobs))
     with cf.ThreadPoolExecutor(8) as p: rows = list(p.map(one, jobs))
     rows.sort(key=lambda r: r[6]['!'] == 'ok')

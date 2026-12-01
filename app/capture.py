@@ -20,8 +20,8 @@ def check_expr(e):
 
 
 class Captures:
-    def __init__(self, store, fab):
-        self.store, self.fab, self.run = store, fab, {}
+    def __init__(self, store, fab, jobs=None):
+        self.store, self.fab, self.run, self.jobs = store, fab, {}, jobs
         self.dir = os.path.join(store.root, 'captures'); os.makedirs(self.dir, exist_ok=True)
         for c in store.q("select * from cap where state='running'"):      # 비정상 종료 흔적
             store.q("update cap set state='interrupted' where id=?", c['id'])
@@ -118,13 +118,13 @@ class Captures:
         self.store.q('delete from span where edge=? and sid=?', ip, sid)
 
     def _one(self, d, n, p, fab, gate):
-        x, sid, ch, log, err, own = p['_x'], None, None, '', '', None
+        x, sid, ch, log, err, own, tag = p['_x'], None, None, '', '', None, None
         path = os.path.join(self.dir, d['id'], '%02d.pcap' % n); secs, e = d['secs'], p['expr']
         try:
             try:
                 if x['kind'] in ('lif', 'pport'):
                     sid = self._open(fab, x); p['sid'] = sid; c = own = fab.fresh('edgeroot', x['edge'])      # Edge는 연결 하나당 채널 수가 적어 지점마다 연결을 따로 쓴다
-                    cmd = 'exec timeout -s INT %d tcpdump -U -nni span-%d -Z root -s %d -w - %s' % (secs, sid, d.get('snap', 256), shlex.quote(e))
+                    cmd = 'exec timeout -k 5 -s INT %d tcpdump -U -nni span-%d -Z root -s %d -w - %s' % (secs, sid, d.get('snap', 256), shlex.quote(e))
                 else:
                     c = own = fab.fresh('host', x['host']); st = p['_stage']
                     src = {'vmnic': '--uplink %s --dir 2' % x['name'], 'vmk': '--vmk %s --dir 2' % x['name'], 'vnic': '--dvfilter %s --stage %s' % (x.get('filter'), st) if st in ('pre', 'post') else '--switchport %s --dir 2' % x['port']}[x['kind']]
@@ -132,13 +132,14 @@ class Captures:
                     if x['kind'] == 'vmnic' and e: f = '(%s or (udp port 6081 and geneve and %s))' % (f, f)     # 오버레이 안쪽도 검색
                     noself = 'not (host %s and tcp port 22)' % x['host'] if x['kind'] in ('vmnic', 'vmk') else ''
                     f = ' and '.join(filter(None, [noself, f]))
-                    tag = 'nt%s%02d' % (d['id'][-6:], n)
                     cmd = "echo Y | timeout -t %d -s INT pktcap-uw %s -s %d -o - 2>/dev/null | tcpdump-uw -U -r - -w - %s" % (secs, src, d.get('snap', 256), shlex.quote(f))
                 c.transport()                                   # 로그인까지 끝낸 뒤 함께 출발해야 시작 시각이 맞는다
             except Exception:
                 gate.abort(); raise
             try: gate.wait(45)                                    # 모든 지점이 준비된 뒤 함께 시작
             except threading.BrokenBarrierError: pass
+            kind = 'edgeroot' if x['kind'] in ('lif', 'pport') else 'host'
+            if self.jobs: tag = self.jobs.begin(x['edge'] if kind == 'edgeroot' else x['host'], kind, 'Packet capture ' + p['name'], secs + 30, d['who']); cmd = self.jobs.wrap(kind, tag, cmd)
             ch = c.channel(); ch.settimeout(2); ch.exec_command(cmd); p['state'] = 'running'; p['began'] = time.time(); end = time.time() + secs + 20
             with open(path, 'wb') as fh:
                 while True:
@@ -163,17 +164,18 @@ class Captures:
         finally:
             if ch:
                 ch.close()
-                if x['kind'] not in ('lif', 'pport') and err: self._kill_host(fab, x, p)
+            if tag:                                             # 장비에 캡처 프로세스가 남지 않았는지 확인하고, 남았으면 끝낸다
+                r = None
+                try: r = self.jobs.end(tag, own)
+                except Exception as ex: r = {'error': str(ex)}
+                if r and r.get('error'): r = self.jobs.end(tag) or r
+                p['clean'] = not (r or {}).get('error')
+                if not p['clean']: p['note'] = (p.get('note') or '') + ' / Cleanup needs review: %s' % (r or {}).get('error')
             if own: own.close()
             if sid:
                 try: self._close(x['edge'], sid, x['lif'])
                 except Exception as ex: p['note'] = (p.get('note') or '') + ' / Cleanup needs review: %s' % ex
             self._save(d)
-
-    @staticmethod
-    def _kill_host(fab, x, p):
-        # 채널을 닫으면 tcpdump-uw가 먼저 끝나고 pktcap-uw는 SIGPIPE 또는 timeout으로 끝난다.
-        p['note'] = (p.get('note') or '') + ' (the host process ends automatically within the remaining time)'
 
     def get(self, cid):
         if cid in self.run: return self.public(self.run[cid])

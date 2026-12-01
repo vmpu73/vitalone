@@ -46,7 +46,7 @@ def neigh(f, x):
 
 
 def bfd(f, x):
-    r = js(f.cli(x['ip'], 'get bfd-sessions | json')); return T(['Type', 'Local', 'Remote', 'State', 'Encapsulation', 'Interval (ms)', 'Diagnostic', 'Last down (UTC)', 'Last up (UTC)'], [[b.get('session_type') or b.get('intf_type'), b.get('local_address'), b.get('remote_address'), up(b.get('state')), b.get('encap'), b.get('rx_interval'), b.get('diag'), b.get('last_down_time', ''), b.get('last_up_time', '')] for b in r], (5,))
+    r = js(f.cli(x['ip'], 'get bfd-sessions | json')); return T(['Type', 'Local', 'Remote', 'State', 'Encapsulation', 'Interval (ms)', 'Diagnostic', 'Last down (UTC)', 'Last up (UTC)'], [[b.get('session_type') or b.get('intf_type'), b.get('local_address'), b.get('remote_address'), up(b.get('state')), b.get('encap') if b.get('encap') not in (None, 'null') else '', b.get('rx_interval'), b.get('diag'), b.get('last_down_time', ''), b.get('last_up_time', '')] for b in r], (5,))
 
 
 def tunnels(f, x): return T(['Encap', 'Local TEP', 'Remote TEP', 'MTU', 'Admin state', 'Rx packets', 'Tx packets', 'Rx drops', 'Tx drops'], [[t.get('encap'), t.get('local-vtep-ip'), t.get('remote-vtep-ip'), t.get('mtu'), up(t.get('admin')), t['stats'].get('rx_pkts'), t['stats'].get('tx_pkts'), t['stats'].get('rx_drops'), t['stats'].get('tx_drops')] for t in js(f.cli(x['ip'], 'get tunnel-ports | json'))], (3, 5, 6, 7, 8), 'Drops are cumulative since boot')
@@ -67,7 +67,7 @@ def flowc(f, x):
     rows = []
     for k, v in js(f.cli(x['ip'], 'get dataplane flow-cache stats | json')).items():
         for z in v if isinstance(v, list) else []: rows.append([k, z.get('core'), z.get('active'), z.get('hit_rate'), z.get('hits'), z.get('misses'), z.get('insertions'), z.get('skipped'), z.get('max_seen_percentage') and round(z['max_seen_percentage'], 1)])
-    return T(['Cache', 'Core', 'Used', 'Hit rate', 'hits', 'misses', 'insertions', 'skipped', 'Max used %'], rows, (4, 5, 6, 7, 8), 'hits · misses are cumulative')
+    return T(['Cache', 'Core', 'Used', 'Hit rate', 'Hits', 'Misses', 'Insertions', 'Skipped', 'Max used %'], rows, (4, 5, 6, 7, 8), 'Hits and misses are cumulative')
 
 
 def mempool(f, x): return T(['Memory pool', 'Size', 'In use', 'Used %', 'Description'], [[z['name'], z['size'], z['in_use_count'], round(100 * z['in_use_count'] / z['size'], 1) if z.get('size') else 0, z.get('description', '')] for z in js(f.cli(x['ip'], 'get dataplane memory stats | json'))], (1, 2, 3))

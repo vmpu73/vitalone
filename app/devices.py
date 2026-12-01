@@ -280,7 +280,7 @@ class Fabric:
     def top(self, h):
         with self.lock:
             t = self.tops.get(h['id'])
-            if not t or t.stop: t = self.tops[h['id']] = Esxtop(self.esx(h['ip']))
+            if not t or t.stop: t = self.tops[h['id']] = Esxtop(self.esx(h['ip']), getattr(self, 'jobs', None))
             return t
 
     def reap(self, sec, force=False):

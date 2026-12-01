@@ -60,3 +60,7 @@ tbody tr:has(.ck:checked) td{background:var(--sel)!important}tbody tr:has(.ck:ch
 @media(max-width:900px){.wsp{grid-column:span 12!important}}
 .wsh{user-select:none;-webkit-user-select:none}body.drag{user-select:none;-webkit-user-select:none}.wsp.drg{pointer-events:none}
 body.drag:has(.wsp.drg){cursor:grabbing}body.drag:has(.wsr:active){cursor:nwse-resize}
+.scroll::-webkit-scrollbar{height:10px;width:10px}.scroll::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--mut) 45%,transparent);border-radius:6px;border:2px solid var(--card)}.scroll::-webkit-scrollbar-track{background:transparent}
+ul.safe{list-style:none;margin:6px 0 0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:10px 28px}ul.safe li{display:grid;gap:2px;padding-left:14px;border-left:2px solid var(--ac);font-size:13px;line-height:1.45}ul.safe li b{font-size:13.5px}ul.safe li span{color:var(--mut)}
+dialog.dlg{border:1px solid var(--line)!important;box-shadow:0 24px 70px rgba(0,0,0,.45)!important}:root[data-theme=dark] dialog.dlg{border-color:color-mix(in srgb,var(--mut) 40%,var(--line))!important;background:color-mix(in srgb,var(--card) 88%,#fff)!important}:root[data-theme=dark] dialog::backdrop{background:rgba(0,0,0,.6)}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) dialog.dlg{border-color:color-mix(in srgb,var(--mut) 40%,var(--line))!important;background:color-mix(in srgb,var(--card) 88%,#fff)!important}:root:not([data-theme=light]) dialog::backdrop{background:rgba(0,0,0,.6)}}

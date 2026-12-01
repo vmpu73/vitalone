@@ -32,13 +32,15 @@ for row in csv.reader(sys.stdin):
 
 
 class Esxtop:
-    def __init__(self, ssh): self.ssh, self.last, self.err, self.stop, self.ch = ssh, None, '', False, None; self.cond = threading.Condition(); threading.Thread(target=self._loop, daemon=True).start()
+    def __init__(self, ssh, jobs=None, who=''): self.ssh, self.last, self.err, self.stop, self.ch, self.jobs, self.who, self.tag = ssh, None, '', False, None, jobs, who, None; self.cond = threading.Condition(); threading.Thread(target=self._loop, daemon=True).start()
 
     def _loop(self):
         try:
             self.ch = self.ssh.transport().open_session(timeout=10); self.ch.settimeout(5)
             # 화면을 닫으면 채널이 끊겨 끝나고, 혹시 남아도 1시간 뒤 스스로 끝난다
-            self.ch.exec_command('timeout -t 3600 -s INT esxtop -b -d 2 -n 100000 2>/dev/null | python3 -u -c ' + shlex.quote(REMOTE)); buf, quiet = b'', time.time()
+            cmd = 'timeout -t 3600 -s INT esxtop -b -d 2 -n 100000 2>/dev/null | python3 -u -c ' + shlex.quote(REMOTE)
+            if self.jobs: self.tag = self.jobs.begin(self.ssh.host, 'host', 'esxtop', 3630, self.who); cmd = self.jobs.wrap('host', self.tag, cmd)
+            self.ch.exec_command(cmd); buf, quiet = b'', time.time()
             while not self.stop:
                 try: d = self.ch.recv(65536)
                 except TimeoutError:
@@ -57,6 +59,9 @@ class Esxtop:
             self.err = str(e) or type(e).__name__
         finally:
             if self.ch: self.ch.close()
+            if self.tag:
+                try: self.jobs.end(self.tag, self.ssh)
+                except Exception: pass
             self.ssh.close()
             self.stop = True
             with self.cond: self.cond.notify_all()

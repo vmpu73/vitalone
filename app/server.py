@@ -5,6 +5,7 @@ from store import Store, ROLES
 from devices import Fabric, STAT
 from vsphere import VC, peer
 from capture import Captures
+from jobs import Jobs
 import diag, inspect_, pkt, tempfile, ff, copy
 from record import Records
 
@@ -14,7 +15,8 @@ STATIC = os.path.join(os.path.dirname(__file__), '..', 'static')
 try: VER = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'VERSION')).read().strip()
 except OSError: VER = '?'
 S = Store(os.path.abspath(ROOT)); FAB = None
-C = Captures(S, lambda: FAB)
+JOBS = Jobs(S, lambda: FAB)
+C = Captures(S, lambda: FAB, JOBS)
 REC = Records(S)
 KEYS = ('manager', 'nsx_user', 'nsx_pw', 'verify', 'same_edge', 'name', 'desc', 'fp', 'edge_user', 'edge_pw', 'edge_root_pw', 'host_pw', 'overrides')
 SECRET = ('nsx_pw', 'edge_pw', 'edge_root_pw', 'host_pw', 'overrides')
@@ -23,7 +25,7 @@ SECRET = ('nsx_pw', 'edge_pw', 'edge_root_pw', 'host_pw', 'overrides')
 def load():
     global FAB
     old, c = FAB, S.get('target'); FAB = Fabric(S, c) if c else None
-    if FAB: FAB.restore()
+    if FAB: FAB.jobs = JOBS; FAB.restore()
     if old: old.close()
 
 
@@ -395,9 +397,10 @@ async def live(r):
     if first and len(LIVE) >= ff.L['live']: await ws.send_json({'t': time.time(), 'error': 'This size (%s) allows %d live objects at once' % (ff.L['name'], ff.L['live']), 'cost': 0}); await ws.close(); return ws
     WHO[i] = r['u']['name']; LIVE.setdefault(i, set()).add(ws); IVS.setdefault(i, {})[ws] = iv
     if first: asyncio.create_task(topper(i) if top else poller(i))
-    tok = r.cookies.get('nt', '')
+    tok = r.cookies.get('nt', ''); t0 = time.time()
     try:
         while not ws.closed:
+            if time.time() - t0 > LIVEMAX: await ws.send_json({'t': time.time(), 'error': 'Live data reached the %d-hour limit. Start it again to continue.' % (LIVEMAX // 3600), 'cost': 0}); await ws.close(); break
             try:
                 m = await ws.receive(timeout=30)
                 if m.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING, WSMsgType.ERROR): break
@@ -620,6 +623,7 @@ async def pk_up(r):
         if os.path.exists(tmp): os.unlink(tmp)
 
 
+LOGMAX, LIVEMAX = 3600, 4 * 3600      # 장비에서 도는 것의 상한(초)
 SDEF = {'banner': '', 'session_h': 8, 'pw_min': 10, 'lock_n': 5, 'lock_min': 5, 'keep': 200, 'cap_secs': 15, 'cap_snap': 256, 'record': 1, 'idle_s': 60, 'live_min': 10}
 SLIM = {'session_h': (1, 24), 'pw_min': (10, 64), 'lock_n': (3, 10), 'lock_min': (1, 60), 'keep': (10, 1000), 'cap_secs': (1, 300), 'record': (0, 1), 'idle_s': (15, 600), 'live_min': (1, 120)}
 
@@ -717,6 +721,11 @@ async def examples(r):
     return J(await off(go))
 
 
+def adet(d):
+    try: return '  ·  '.join('%s: %s' % (k, ', '.join(map(str, v)) if isinstance(v, list) else v) for k, v in json.loads(d).items() if v not in ('', None))[:240]
+    except Exception: return d[:160]
+
+
 @need('viewer')
 async def changes(r):
     """최근 변경과 알람 — vCenter 이벤트, NSX 설정 변경, NSX 알람, 이 프로그램의 작업을 한 시간축으로 모은다."""
@@ -736,7 +745,7 @@ async def changes(r):
             out.append({'t': (x.get('last_reported_time') or x.get('_last_modified_time') or 0) / 1000, 'src': 'NSX', 'sev': 'ok' if x.get('status') == 'RESOLVED' else 'bad' if x.get('severity') in ('CRITICAL', 'HIGH') else 'warn', 'kind': 'Alarm', 'obj': x.get('node_display_name') or x.get('entity_id', ''), 'msg': '%s — %s%s' % (x.get('event_type_display_name') or x.get('event_type'), x.get('summary') or x.get('description', ''), ' (resolved)' if x.get('status') == 'RESOLVED' else ''), 'who': ''})
     def app_():
         for x in S.q('select * from audit where t>? order by t desc limit 300', a):
-            if x['what'] not in ('login',): out.append({'t': x['t'], 'src': 'VitalOne', 'sev': 'info', 'kind': 'Action', 'obj': '', 'msg': x['what'] + ' ' + x['detail'][:160], 'who': x['who']})
+            if x['what'] not in ('login',): out.append({'t': x['t'], 'src': 'VitalOne', 'sev': 'info', 'kind': 'Action', 'obj': '', 'msg': x['what'] + '  ' + adet(x['detail']), 'who': x['who']})
     def go():
         js_ = [('NSX change', nsx, ()), ('NSX alarms', al, ()), ('Action', app_, ())] + [('vCenter ' + v.c['addr'], vc, (i, v)) for i, v in f.vcs.items()]
         for n, j in [(n, f.pool.submit(fn, *k)) for n, fn, k in js_]:
@@ -759,19 +768,25 @@ async def tail(r):
         try: q.put_nowait(m)
         except asyncio.QueueFull: pass
     def work():
-        ch = s = None
+        ch = s = tag = None
         try:
-            s = fab().fresh('edgeroot' if x['kind'] == 'edge' else 'host', x['ip']); ch = s.channel(); ch.get_pty('vt100', 4000, 50); ch.settimeout(1); ch.exec_command('tail -n 200 -f ' + p); buf = ''
+            s = fab().fresh('edgeroot' if x['kind'] == 'edge' else 'host', x['ip']); ch = s.channel(); ch.get_pty('vt100', 4000, 50); ch.settimeout(1); kind = 'edgeroot' if x['kind'] == 'edge' else 'host'; tag = JOBS.begin(x['ip'], kind, 'Log stream ' + p, LOGMAX + 30, r['u']['name']); t0 = time.time()
+            ch.exec_command(JOBS.wrap(kind, tag, ('timeout -t %d ' if kind == 'host' else 'timeout %d ') % LOGMAX + 'tail -n 200 -f ' + p)); buf = ''
             while not st['stop']:
                 try: d = ch.recv(65536)
                 except TimeoutError: continue
-                if not d: break
+                if not d:
+                    if time.time() - t0 >= LOGMAX - 5: L.call_soon_threadsafe(put, {'error': 'The log stream reached the %d-minute limit. Start it again to continue.' % (LOGMAX // 60)})
+                    break
                 buf += d.decode(errors='replace'); *ln, buf = buf.split('\n')
                 if ln: L.call_soon_threadsafe(put, {'l': [z.rstrip('\r')[:2000] for z in ln]})
         except Exception as e: L.call_soon_threadsafe(put, {'error': str(e)})
         finally:
             try: ch and (ch.send('\x03'), ch.close())
             except Exception: pass
+            if tag:
+                try: JOBS.end(tag, s)
+                except Exception: pass
             if s: s.close()
             L.call_soon_threadsafe(put, None)
     L.run_in_executor(None, work); tok = r.cookies.get('nt', '')
@@ -1017,17 +1032,79 @@ async def up(app):
     app['tlock'], app['hlock'] = asyncio.Lock(), asyncio.Lock(); load()
     app['rp'] = asyncio.create_task(reaper(app))
     if FAB and S.q('select 1 from span limit 1'): app['cl'] = asyncio.create_task(off_bg(C.cleanup_stale))
+    if FAB and S.q('select 1 from job limit 1'): app['jb'] = asyncio.create_task(off_bg(JOBS.sweep))      # 앱이 죽기 전에 띄운 작업이 장비에 남았는지 확인
 
 
 async def off_bg(f): return await off(f)
 
 
-async def down(app):
+async def halt_all():
+    """장비에서 도는 것을 모두 멈춘다: 실시간 화면, 캡처, esxtop, 열린 연결."""
+    n = {'live': len(LIVE), 'captures': len(C.run)}
+    for L in list(LIVE.values()):
+        for w in list(L):
+            try: await w.close()
+            except Exception: pass
     for d in C.run.values(): d['stop'] = True
-    await off(REC.sweep, True)
+    if FAB:
+        for t in FAB.tops.values(): t.stop = True
     for _ in range(60):
         if not C.run: break
         await asyncio.sleep(.5)
+    await asyncio.sleep(1.5)
+    return n
+
+
+def tf_sweep():
+    """우리가 만든 Traceflow 객체가 남아 있으면 지운다."""
+    n = 0
+    try:
+        for t in FAB.nsx.get('/policy/api/v1/infra/traceflows').get('results', []):
+            if str(t.get('id', '')).startswith('nsx-ts-'): FAB.nsx.req('DELETE', '/policy/api/v1/infra/traceflows/' + t['id']); n += 1
+    except Exception: return None
+    return n
+
+
+def act_state():
+    f = FAB; nm = {x['ip']: x['name'] for x in f.idx.values() if x.get('kind') in ('edge', 'host') and x.get('ip')} if f else {}; now = time.time(); KN = {'edge': 'Edge CLI', 'edge2': 'Edge CLI', 'edgeroot': 'Edge root', 'host': 'ESX root'}
+    conns = [{'dev': nm.get(ip, ip), 'ip': ip, 'kind': KN.get(k, k), 'idle': round(now - s.last), 'busy': s.busy} for (k, ip), s in list(f.conns.items()) if s.t and s.t.is_active()] if f else []
+    if f and f.central and f.central.t and f.central.t.is_active(): conns.append({'dev': 'NSX Manager', 'ip': f.central.host, 'kind': 'Central CLI', 'idle': round(now - f.central.last), 'busy': f.central.busy})
+    if f: conns += [{'dev': v.c.get('name') or v.c['addr'], 'ip': v.c['addr'], 'kind': 'vCenter API', 'idle': round(now - v.last), 'busy': v.busy} for v in f.vcs.values() if v.s]
+    live = [{'name': (f.idx.get(i.split(':', 1)[-1] if i.startswith('top:') else i) or {}).get('name', i) if f else i, 'kind': 'esxtop' if i.startswith('top:') else 'Live values', 'viewers': len(w), 'who': WHO.get(i, '')} for i, w in LIVE.items()]
+    caps = [{'id': d['id'], 'who': d['who'], 'points': len(d['points']), 'left': max(0, round(d['t'] + d['secs'] - now))} for d in C.run.values()]
+    jobs = [dict(j, name=nm.get(j['dev'], j['dev'])) for j in JOBS.rows()]
+    spans = [{'dev': nm.get(x['edge'], x['edge']), 'sid': x['sid']} for x in S.q('select * from span')]
+    return {'conns': conns, 'live': live, 'caps': caps, 'jobs': jobs, 'spans': spans, 'sync': SY['run'], 'idle_s': sett()['idle_s'], 'live_min': sett()['live_min']}
+
+
+@need('viewer')
+async def act_get(r): return J(act_state())
+
+
+@need('operator')
+async def act_post(r):
+    b = await r.json(); f = fab(); rep = {}
+    if b.get('action') == 'stop': rep['stopped'] = await halt_all()
+    elif b.get('action') != 'verify': raise ValueError('Unknown action')
+    def chk():
+        out = JOBS.sweep(); devs = []
+        for (k, ip), s in list(f.conns.items()):                    # 지금 root로 닿는 장비는 표식 프로세스가 없는지 직접 본다
+            if k in ('host', 'edgeroot') and s.t and s.t.is_active() and not JOBS.live:
+                try: devs.append(JOBS.verify(ip, k))
+                except Exception as e: devs.append({'dev': ip, 'error': str(e)})
+        sp = C.cleanup_stale(); return out, devs, len(sp)
+    rep['jobs'], rep['devices'], rep['spans'] = await off(chk); rep['traceflows'] = await off(tf_sweep)
+    if b.get('action') == 'stop': await off(f.reap, -1, True)
+    S.audit(r['u']['name'], 'activity.' + b['action'], **{k: (len(v) if isinstance(v, list) else v) for k, v in rep.items()}); rep['state'] = act_state(); return J(rep)
+
+
+async def down(app):
+    try: await asyncio.wait_for(halt_all(), 40)
+    except Exception: pass
+    await off(REC.sweep, True)
+    if FAB:
+        try: await off(FAB.close)
+        except Exception: pass
 
 
 def app():
@@ -1037,7 +1114,7 @@ def app():
     g('/api/cap/{cid}/compare', cap_compare); g('/api/cap/{cid}/zip', cap_zip); g('/api/cap/{cid}/{n:\\d+}/packets', cap_packets); g('/api/cap/{cid}/{n:\\d+}.pcap', cap_file)
     g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/snapshot', snapshot)
     g('/api/cap/{cid}/{n:\\d+}/tcp', cap_tcp); g('/api/hostkeys', hostkeys); p('/api/hostkeys', hostkeys); p('/api/password', password)
-    g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); g('/api/overview', overview); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
+    g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); g('/api/overview', overview); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
 
 
 if __name__ == '__main__':
