@@ -1150,6 +1150,14 @@ COL = collect.Collect(S, lambda: FAB, label)
 async def col_list(r): return J({'rows': await off(COL.list), 'max': {'obj': collect.MAXOBJ, 'dur': collect.MAXDUR, 'iv': collect.MINIV, 'runs': collect.RUNS}})
 
 
+@need('viewer')
+async def calls(r):
+    import devices
+    n = int(r.query.get('n', 0)); L = [dict(c) for c in list(devices.CALLS) if c['n'] > n or (c.get('v') or 0) > n or c['ms'] is None]; nm = {x['ip']: x['name'] for k in ('edges', 'hosts') for x in (FAB.tree_ or {}).get(k, [])} if FAB else {}
+    for c in L: c['name'] = nm.get(c['dev'], c['dev'])
+    return J({'n': devices.CSEQ[0], 't': time.time(), 'calls': L[-200:]})
+
+
 @need('operator')
 async def col_post(r):
     b = await r.json(); u = r['u']['name']; await ready()
@@ -1245,7 +1253,7 @@ def app():
     g('/', index); a.router.add_static('/static', STATIC); p('/api/login', login); p('/api/logout', logout); g('/api/me', me); g('/api/tree', tree)
     g('/api/sessions/{id}', sessions); g('/api/live/{id}', live); p('/api/cap', cap_start); g('/api/cap', cap_list); p('/api/cap/delete', cap_delete); g('/api/cap/{cid}', cap_get); p('/api/cap/{cid}/stop', cap_stop)
     g('/api/cap/{cid}/compare', cap_compare); g('/api/cap/{cid}/zip', cap_zip); g('/api/cap/{cid}/{n:\\d+}/packets', cap_packets); g('/api/cap/{cid}/{n:\\d+}.pcap', cap_file)
-    g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); g('/api/health/progress', health_prog); p('/api/health', health_cancel); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/collect', col_list); p('/api/collect', col_post); g('/api/collect/{id}', col_get)
+    g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); g('/api/health/progress', health_prog); p('/api/health', health_cancel); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/calls', calls); g('/api/collect', col_list); p('/api/collect', col_post); g('/api/collect/{id}', col_get)
     g('/api/cap/{cid}/{n:\\d+}/tcp', cap_tcp); g('/api/hostkeys', hostkeys); p('/api/hostkeys', hostkeys); p('/api/password', password)
     g('/api/data', data_get); p('/api/data', data_post); g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/state/{id:[0-9a-f]{8}}', st_get); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); p('/api/watch', watch_post); g('/api/logical', logical); g('/api/focus', focus_get); p('/api/focus', focus_put); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
 

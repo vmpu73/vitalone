@@ -26,19 +26,20 @@ class Collect:
         if 'state' in items and sv and not 60 <= sv <= 3600: raise ValueError('State tables can be read every 1 to 60 minutes')
         with self.lock:
             if len(self.run) >= RUNS: raise ValueError('%d collections are already running. Wait until one ends or stop it' % RUNS)
-            i = secrets.token_hex(5); os.makedirs(self.p(i)); d = {'id': i, 't': time.time(), 'who': who, 'name': str(b.get('name') or '')[:100] or time.strftime('%m-%d %H:%M'), 'objs': [{'id': x['id'], 'name': self.label(x), 'kind': x['kind']} for x in xs], 'items': items, 'dur': dur, 'iv': iv, 'sv': sv, 'guard': bool(b.get('guard', 1)), 'state': 'running', 'n': 0, 'err': {}, 'note': '', 'end': 0, 'calls': 0, 'states': []}
+            i = secrets.token_hex(5); os.makedirs(self.p(i)); d = {'id': i, 't': time.time(), 'who': who, 'name': str(b.get('name') or '')[:100] or time.strftime('%m-%d %H:%M'), 'objs': [{'id': x['id'], 'name': self.label(x), 'kind': x['kind']} for x in xs], 'items': items, 'dur': dur, 'iv': iv, 'sv': sv, 'guard': bool(b.get('guard', 1)), 'state': 'running', 'n': 0, 'err': {}, 'note': '', 'end': 0, 'calls': 0, 'states': [], 'stage': 'Starting', 'now': '', 'next': 0, 'last': {}}
             d['_stop'] = threading.Event(); self.run[i] = d
         self.s.q('insert into coll values(?,?,?,?,?,?)', i, d['t'], who, 'running', d['t'] + dur + keep, json.dumps(self.pub(d))); threading.Thread(target=self._go, args=(d, xs), daemon=True).start(); return i
 
     @staticmethod
-    def pub(d): return {k: v for k, v in d.items() if not k.startswith('_')}
+    def pub(d): return {k: v for k, v in d.items() if not k.startswith('_') and (k != 'last' or d['state'] == 'running')}
 
     def _state(self, d, xs, tag):
-        f, o = self.fab(), {}
+        f, o = self.fab(), {}; tot = sum(1 + sum(c['kind'] in ('sr', 'lb') for c in x.get('children', [])) for x in xs if x['kind'] in ('edge', 'host')); d['stage'] = {'start': 'State at the start', 'end': 'State at the end'}.get(tag, 'State in between'); k0 = 0
         for x in xs:
             if d['_stop'].is_set() and tag != 'end': break
             if x['kind'] not in ('edge', 'host') or x['kind'] == 'host' and x.get('via') != 'ssh': continue
             for y in [x] + [c for c in x.get('children', []) if c['kind'] in ('sr', 'lb')][:40]:
+                k0 += 1; d['now'] = '%s (%d of %d)' % (x['name'] if y is x else '%s / %s' % (x['name'], y['name']), k0, tot)
                 for k, t, fn in inspect_.VIEWS.get(y['kind'], []):
                     if not cmpstate.wanted(y['kind'], k) or y['kind'] == 'sr' and k == 'bgp' and y.get('rtype') != 'T0' or y['kind'] == 'lb' and y.get('ha') != 'Active': continue
                     try: v = fn(f, y); d['calls'] += 1
@@ -68,10 +69,12 @@ class Collect:
             ns = time.time() + d['sv'] if d['sv'] else 9e12; nx = time.time()
             with gzip.open(self.p(d['id'], 'live.jsonl.gz'), 'at') as h, cf.ThreadPoolExecutor(4) as p:
                 while time.time() < end and not stop.is_set():
+                    d['stage'], d['now'] = 'Live metrics', ''
                     if live:
                         for x, t, v, e in p.map(one, live):
                             d['calls'] += 1
                             if v is None: d['err'][self.label(x)] = e; continue
+                            d['last'][x['id']] = [t, v]
                             h.write(json.dumps([round(t, 2), x['id'], v], ensure_ascii=False) + '\n')
                             hot = max([z for k, z in v.items() if re.match(r'Core \d+ %', k)] or [0])
                             if d['guard'] and x['kind'] == 'edge' and hot >= 90: d['note'] = 'Stopped by the safety limit: a datapath core of %s reached %.0f%%' % (x['name'], hot); d['_skip'] = 1; stop.set()
@@ -79,19 +82,20 @@ class Collect:
                         if g: live = [x for x in live if x not in g]; d['note'] = 'No longer read after three failures: ' + ', '.join(self.label(x) for x in g)
                         if not live and d['items'] == ['live']: break
                     if time.time() >= ns and time.time() < end - 30: self._state(d, xs, 'mid'); ns += d['sv']
-                    nx = max(nx + (d['iv'] or 10), time.time() + 1); stop.wait(max(.5, min(nx, end, ns if d['sv'] else 9e12) - time.time()))
+                    nx = max(nx + (d['iv'] or 10), time.time() + 1); d['next'] = nx; stop.wait(max(.5, min(nx, end, ns if d['sv'] else 9e12) - time.time()))
             if 'state' in d['items'] and time.time() - d['t'] > 5 and not d.get('_skip'): self._state(d, xs, 'end')
             if 'log' in d['items']:
+                d['stage'] = 'Logs'
                 for x in xs:
                     if x['kind'] not in LOGF: continue
-                    k, path = LOGF[x['kind']]
+                    k, path = LOGF[x['kind']]; d['now'] = x['name']
                     try:
                         with gzip.open(self.p(d['id'], 'log-%s.txt.gz' % re.sub(r'[^\w.-]', '_', x['name'])), 'wt') as h: h.write(self._log(f.ssh(k, x['ip']).run('tail -n 20000 %s' % path, timeout=60), d['t']))
                         d['calls'] += 1
                     except Exception as e: d['err'][x['name'] + ' log'] = str(e)
             d['state'] = 'stopped' if stop.is_set() else 'done'
         except Exception as e: d['state'], d['note'] = 'failed', str(e) or type(e).__name__
-        d['end'] = time.time(); self.s.q('update coll set state=?, doc=? where id=?', d['state'], json.dumps(self.pub(d)), d['id']); self.run.pop(d['id'], None); self.s.audit(d['who'], 'collect.end', id=d['id'], state=d['state'], samples=d['n'])
+        d['end'] = time.time(); d['stage'] = d['now'] = ''; self.s.q('update coll set state=?, doc=? where id=?', d['state'], json.dumps(self.pub(d)), d['id']); self.run.pop(d['id'], None); self.s.audit(d['who'], 'collect.end', id=d['id'], state=d['state'], samples=d['n'])
 
     @staticmethod
     def _log(t, t0):

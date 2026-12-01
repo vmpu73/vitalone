@@ -44,8 +44,10 @@ class VC:
         return x.find('Body')[0]
 
     def call(self, m, this, inner=''):
+        from devices import call
         self.busy += 1
-        try: return self._call(m, this, inner)
+        try:
+            with call(self.c['addr'], 'vCenter API', m): return self._call(m, this, inner)
         finally: self.busy -= 1; self.last = time.time()
 
     def _call(self, m, this, inner):

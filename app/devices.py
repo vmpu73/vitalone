@@ -1,5 +1,5 @@
 """NSX API와 장비 SSH. 실행하는 명령은 전부 이 파일에 고정되어 있고, 인자는 검증한 값만 들어간다."""
-import base64, collections, concurrent.futures as cf, hashlib, json, re, threading, time
+import shlex, base64, collections, concurrent.futures as cf, hashlib, json, re, threading, time
 import paramiko, requests, urllib3
 from esxtop import Esxtop
 from vsphere import VC, VMC, Pin
@@ -14,11 +14,32 @@ STAT = {'api': 0, 'ssh': 0, 'vc': 0, 'last': 0}      # 장비로 나간 호출 �
 def hit(k): STAT[k] += 1; STAT['last'] = time.time()
 
 
+CALLS, CSEQ, CLK = collections.deque(maxlen=600), [0], threading.Lock()
+
+
+class call:
+    """장비로 나간 호출 하나. 화면의 진행 표시와 Device Activity가 보여 준다. 암호는 명령에 들어가지 않는다."""
+    def __init__(self, dev, via, what):
+        with CLK: CSEQ[0] += 1; self.d = {'n': CSEQ[0], 't': time.time(), 'dev': dev, 'via': via, 'what': re.sub(r'\s+', ' ', what)[:160], 'ms': None, 'err': ''}; CALLS.append(self.d)
+
+    def __enter__(self): return self
+
+    def __exit__(self, a, b, c): self.d['ms'] = int(1000 * (time.time() - self.d['t'])); self.d['err'] = str(b)[:120] if b else ''; self.d['v'] = CSEQ[0] = CSEQ[0] + 1
+
+
 AUTH = collections.defaultdict(threading.Lock)      # 같은 장비에 동시에 로그인하면 인증이 실패할 수 있어 한 번에 하나씩
 
 
 GATE = threading.BoundedSemaphore(8)      # 어플라이언스 전체에서 장비로 동시에 나가는 명령 수
 SYNCPAR = 4      # 동기화가 동시에 접속하는 장비 수
+
+
+def bounded(kind, cmd, n):
+    """장비에서 n초 안에 반드시 끝나게 한다. 연결이 끊기거나 어플라이언스가 죽어도 남지 않는다.
+    ESX의 timeout은 자식 프로세스를 남기므로(실측) 프로세스 묶음 전체를 끝내는 감시를 붙인다. Edge의 timeout은 묶음을 끝낸다."""
+    if kind == 'host': return "( trap 'kill $S 2>/dev/null; exit' TERM; sleep %d & S=$!; wait $S; kill -9 -- -$$ ) >/dev/null 2>&1 </dev/null & W=$!; { %s\n}; R=$?; kill $W 2>/dev/null; exit $R" % (n, cmd)
+    if kind == 'edgeroot': return 'timeout -k 5 %d bash -c %s' % (n, shlex.quote(cmd))
+    return cmd
 
 
 class SSH:
@@ -27,7 +48,7 @@ class SSH:
         self.store, self.host, self.user, self.pw = store, host, user, pw
         self.sh, self.prompt, self.shlock = None, None, threading.RLock()
         self.t, self.lock, self.bad_until, self.err = None, threading.Lock(), 0, ''
-        self.last, self.busy = time.time(), 0
+        self.last, self.busy = time.time(), 0; self.kind = ''
         self.slots = threading.BoundedSemaphore(2)      # Edge는 동시 채널이 많으면 거절한다
 
     def transport(self):
@@ -62,9 +83,9 @@ class SSH:
                 time.sleep(.3 * (n + 1))
 
     def run(self, cmd, timeout=40):
-        hit('ssh'); self.busy += 1
+        hit('ssh'); self.busy += 1; c0 = cmd; cmd = bounded(self.kind, cmd, int(timeout) + 5)
         try:
-            with GATE: return self._run(cmd, timeout)
+            with GATE, call(self.host, {'host': 'SSH (ESX)', 'edgeroot': 'SSH (Edge root)'}.get(self.kind, 'CLI'), c0): return self._run(cmd, timeout)
         finally: self.busy -= 1; self.last = time.time()
 
     def _run(self, cmd, timeout):
@@ -85,7 +106,7 @@ class SSH:
         """NSX CLI 세션 하나를 열어 두고 명령만 이어 보낸다. 명령마다 새로 띄우면 Edge 서비스 코어를 많이 쓴다(실측)."""
         hit('ssh'); self.busy += 1
         try:
-            with GATE: return self._cli(cmd, timeout)
+            with GATE, call(self.host, 'CLI', cmd): return self._cli(cmd, timeout)
         finally: self.busy -= 1; self.last = time.time()
 
     def _cli(self, cmd, timeout):
@@ -143,7 +164,8 @@ class NSX:
     def get(self, p, **kw):
         if time.time() < self.bad: raise RuntimeError('Waiting to retry after NSX authentication failure')
         if not hasattr(self.s, 's'): self.s.s = requests.Session(); self.s.s.auth = self.auth; self.s.s.verify = self.verify; self.s.s.headers['Connection'] = 'close'; self.fp and self.s.s.mount('https://', Pin(self.fp))
-        hit('api'); r = self.s.s.get(self.b + p, timeout=25, **kw)
+        hit('api')
+        with call(self.b[8:], 'NSX API', 'GET ' + p): r = self.s.s.get(self.b + p, timeout=25, **kw)
         if r.status_code in (401, 403): self.bad = time.time() + 300
         if r.status_code != 200: raise RuntimeError('NSX API %s %s' % (r.status_code, p.split('?')[0]))
         return r.json()
@@ -186,7 +208,7 @@ class Fabric:
                 m = self.mem.get((kind.replace('edge2', 'edge'), ip)) or self.mem.get((kind.replace('edge2', 'edge'), '*'))
                 if m and m[2] > time.time(): u, p = m[0], m[1]
                 if not p: raise RuntimeError('%s login required (%s)' % ({'edge': 'Edge CLI', 'edge2': 'Edge CLI', 'edgeroot': 'Edge root', 'host': 'ESX root'}[kind], ip))
-                self.conns[(kind, ip)] = SSH(self.store, ip, u, p)
+                self.conns[(kind, ip)] = SSH(self.store, ip, u, p); self.conns[(kind, ip)].kind = kind
             return self.conns[(kind, ip)]
 
     def can(self, kind, ip):
@@ -196,10 +218,10 @@ class Fabric:
 
     def esx(self, ip):
         m = self.mem.get(('host', ip)); p = m[1] if m and m[2] > time.time() else next((w[2] for w in (l.split(None, 2) for l in (self.c.get('overrides') or '').splitlines()) if len(w) == 3 and w[:2] == ['host', ip]), self.c.get('host_pw', ''))
-        return SSH(self.store, ip, 'root', p)
+        n = SSH(self.store, ip, 'root', p); n.kind = 'host'; return n
 
     def fresh(self, kind, ip):
-        a = self.ssh(kind, ip); return SSH(self.store, a.host, a.user, a.pw)
+        a = self.ssh(kind, ip); n = SSH(self.store, a.host, a.user, a.pw); n.kind = kind; return n
 
     def need(self, ids):
         """이 대상들을 캡처하기 전에 로그인해야 하는 장비"""

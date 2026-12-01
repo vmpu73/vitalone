@@ -1,5 +1,5 @@
 """패킷 분석 — tshark(Wireshark 해석 엔진)를 별도 프로세스로 실행한다. 셸을 거치지 않고, 시간과 크기를 제한한다."""
-import collections, os, re, resource, shutil, subprocess, tempfile, threading, xml.etree.ElementTree as ET
+import collections, concurrent.futures as cf, os, re, resource, shutil, subprocess, tempfile, threading, xml.etree.ElementTree as ET
 TS = shutil.which('tshark') or next((p for p in ('/usr/bin/tshark', '/Applications/Wireshark.app/Contents/MacOS/tshark') if os.path.exists(p)), None)
 MAXROW = 60000
 CACHE, LOCK, SLOT, COL = collections.OrderedDict(), threading.Lock(), threading.BoundedSemaphore(3), {}
@@ -148,9 +148,14 @@ def counts(paths, lib, f=''):
         k = (p, os.path.getmtime(p), f)
         if k not in CNT:
             a = [0] * len(L)
+            if not run(['-r', p, '-c', '1', '-T', 'fields', '-e', 'frame.number'], 30).strip(): CNT[k] = a; continue
             for z in range(0, len(L), 45):
                 w = [('(%s) && (%s)' % (f, q)) if f else q for q in L[z:z + 45]]; t = run(['-r', p, '-q'] + [x for q in w for x in ('-z', 'io,stat,0,' + q)], 120)
                 c = [int(b) for b in re.findall(r'\|\s*[\d.]+\s*<>\s*\S+\s*\|\s*(\d+)\s*\|', t)]; h = re.search(r'Col\s+1:\s*(.{1,14})', t); hd = h.group(1).strip().rstrip('|').strip() if h else ''
+                # 모든 패킷의 시각이 같으면(1개짜리 캡처) io,stat이 빈 표를 찍는다 → 필터마다 센다
+                if not c and re.search(r'Duration:\s*0(\.0+)?\s', t):
+                    with cf.ThreadPoolExecutor(3) as ex: a[z:z + len(w)] = list(ex.map(lambda q: len(run(['-r', p, '-Y', q, '-T', 'fields', '-e', 'frame.number'], 30).split()), w))
+                    continue
                 if len(c) != len(w): raise ValueError('The counts could not be read')
                 # tshark는 판에 따라 등록한 반대 순서로 찍는다. 첫 표의 이름으로 방향을 정한다
                 if len(w) > 1 and not w[0].startswith(hd): c.reverse()
