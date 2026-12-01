@@ -376,7 +376,7 @@ async def topper(i):
 LIVE = {}      # 대상별 수집기 하나를 여러 화면이 함께 쓴다
 
 
-IVS, WHO = {}, {}
+IVS, WHO, WAKE = {}, {}, {}
 
 
 def label(x): return '%s / %s / %s' % (x.get('edge_name'), x.get('router'), x['name']) if x['kind'] == 'lif' else '%s.%s' % (x['vm'], x['name']) if x['kind'] == 'vnic' else '%s / %s' % (x['host_name'], x['name']) if x.get('host_name') else x['name']
@@ -411,8 +411,14 @@ async def poller(i):
         for w in list(LIVE.get(i, ())):
             try: await asyncio.wait_for(w.send_json(msg), 3)
             except Exception: LIVE.get(i, set()).discard(w)
-        await asyncio.sleep(max(.2, min(IVS.get(i, {}).values() or [5]) - (time.time() - t0)))
-    LIVE.pop(i, None)
+        await asyncio.sleep(.2); e = WAKE.setdefault(i, asyncio.Event())
+        while LIVE.get(i):      # 보는 사람이 없어지면 바로 끝내고, 간격이 바뀌면 다시 계산한다
+            left = min(IVS.get(i, {}).values() or [5]) - (time.time() - t0)
+            if left <= 0: break
+            e.clear()
+            try: await asyncio.wait_for(e.wait(), left)
+            except asyncio.TimeoutError: break
+    LIVE.pop(i, None); WAKE.pop(i, None)
 
 
 @need('viewer')
@@ -421,6 +427,7 @@ async def live(r):
     i = ('top:' if top else '') + x['id']; first = i not in LIVE
     if first and len(LIVE) >= ff.L['live']: await ws.send_json({'t': time.time(), 'error': 'This size (%s) allows %d live objects at once' % (ff.L['name'], ff.L['live']), 'cost': 0}); await ws.close(); return ws
     WHO[i] = r['u']['name']; LIVE.setdefault(i, set()).add(ws); IVS.setdefault(i, {})[ws] = iv
+    if i in WAKE: WAKE[i].set()
     if first: asyncio.create_task(topper(i) if top else poller(i))
     tok = r.cookies.get('nt', ''); t0 = time.time()
     try:
@@ -431,7 +438,9 @@ async def live(r):
                 if m.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING, WSMsgType.ERROR): break
             except asyncio.TimeoutError: pass
             if not S.who(tok): await ws.close(); break
-    finally: LIVE.get(i, set()).discard(ws); IVS.get(i, {}).pop(ws, None)
+    finally:
+        LIVE.get(i, set()).discard(ws); IVS.get(i, {}).pop(ws, None)
+        if i in WAKE: WAKE[i].set()
     return ws
 
 
@@ -668,7 +677,7 @@ def sett(): return dict(SDEF, **(S.get('settings') or {}))
 
 
 @need('viewer')
-async def set_get(r): return J(sett())
+async def set_get(r): return J(dict(sett(), live_max=ff.L['live']))
 
 
 @need('admin')
