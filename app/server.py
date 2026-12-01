@@ -66,6 +66,8 @@ async def guard(request, handler):
 
 async def login(r):
     b = await r.json()
+    # 업데이트 전에 열어 둔 화면은 로그인해도 옛 코드가 계속 돈다. 브라우저에서 온 요청만 확인한다
+    if r.headers.get('Sec-Fetch-Mode') and r.headers.get('X-Client-Build') != BUILD: raise PermissionError('VitalOne was updated. Reload this page (Ctrl+F5 or Cmd+Shift+R), then log in')
     if len({s['name'] for s in S.sessions.values() if s['exp'] > time.time()} - {b['name']}) >= ff.L['users']: raise PermissionError('This size (%s) allows %d concurrent users' % (ff.L['name'], ff.L['users']))
     t = await off(S.login, b['name'], b['pw'], r.remote); S.audit(b['name'], 'login', ip=r.remote)
     x = J({'ok': 1}); x.set_cookie('nt', t, httponly=True, secure=True, samesite='Strict', max_age=sett()['session_h'] * 3600); return x
@@ -98,6 +100,9 @@ SY = {'run': False, 'step': '', 'err': '', 't0': 0, 'id': 0}
 
 async def sync_run(who, scope):
     if SY['run']: raise ValueError('A sync is already running')
+    w = 60 - (time.time() - SY.get('end', 0))
+    if w > 0 and fab().tree_: raise ValueError('The inventory was just synced. Try again in %d seconds' % (w + 1))
+    fab().sstop.clear()
     if scope not in ('all', 'nsx') and scope not in fab().vcs: raise ValueError('Object not found')
     SY.update(run=True, step='Starting', err='', t0=time.time(), id=SY['id'] + 1)
     try:
@@ -105,7 +110,7 @@ async def sync_run(who, scope):
             d = await off(fab().sync, scope, lambda s: SY.update(step=s)); d['who'] = who; h = (S.get('syncs') or [])[:99]; S.put('syncs', [d] + h); S.audit(who, 'inventory.sync', scope=scope, sec=d['sec'], api=d['api'], ssh=d['ssh'], vc=d['vc']); return d
     except Exception as e:
         SY['err'] = str(e) or type(e).__name__; S.put('syncs', [{'t': time.time(), 'scope': scope, 'sec': round(time.time() - SY['t0'], 1), 'who': who, 'fail': SY['err']}] + (S.get('syncs') or [])[:99]); raise
-    finally: SY['run'] = False
+    finally: SY['run'] = False; SY['end'] = 0 if FAB and FAB.sstop.is_set() else time.time()
 
 
 TL = asyncio.Lock()
@@ -118,7 +123,12 @@ def app_lock(): return TL
 async def sync_post(r):
     b = await r.json(); fab()
     if b.get('disconnect'): [await w.close() for L in list(LIVE.values()) for w in list(L)]; await off(fab().reap, -1, True); S.audit(r['u']['name'], 'disconnect'); return J({'ok': 1})
+    if b.get('cancel'):
+        if SY['run']: fab().sstop.set(); S.audit(r['u']['name'], 'sync.cancel')
+        return J({'ok': 1})
     if SY['run']: raise ValueError('A sync is already running')
+    w = 60 - (time.time() - SY.get('end', 0))
+    if w > 0 and fab().tree_: raise ValueError('The inventory was just synced. Try again in %d seconds' % (w + 1))
     if (b.get('scope') or 'all') not in ('all', 'nsx', *fab().vcs): raise ValueError('Object not found, or the vCenter is stopped')
     async def go():
         try: await sync_run(r['u']['name'], b.get('scope') or 'all')
@@ -264,6 +274,12 @@ async def ready():
     f = fab()
     if not f.tree_: raise ValueError('Read the inventory first')
     return f
+
+
+@need('viewer')
+async def health_prog(r):
+    p = getattr(FAB, 'hprog', None) or {}
+    return J({'n': p.get('n', 0), 'total': p.get('total', 0), 'now': list(p.get('now', []))[:6], 'run': r.app['hlock'].locked()})
 
 
 @need('viewer')
@@ -843,7 +859,7 @@ def spath(i):
 async def st_list(r):
     o = []
     for n in os.listdir(SDIR):
-        try: d = json.load(open(os.path.join(SDIR, n))); o.append(dict({k: d[k] for k in ('id', 'name', 't', 'who', 'n')}, devs=d.get('devs', [])))
+        try: d = json.load(open(os.path.join(SDIR, n))); o.append(dict({k: d[k] for k in ('id', 'name', 't', 'who', 'n')}, devs=d.get('devs') or sorted({k.split(' › ')[0] for k in d['data']}), ids=d.get('ids') or []))
         except (ValueError, KeyError): pass
     return J(sorted(o, key=lambda z: -z['t']))
 
@@ -866,8 +882,10 @@ async def st_new(r):
         return o
     def go():
         a = {}
-        for o in f.pool.map(one, xs): a.update(o)
-        i = secrets.token_hex(4); d = {'id': i, 'name': str(b.get('name') or '')[:80] or time.strftime('%m-%d %H:%M'), 't': time.time(), 'who': u, 'n': len(a), 'devs': [x['name'] for x in xs], 'data': a}
+        import concurrent.futures as cf
+        with cf.ThreadPoolExecutor(4) as p:      # 한 번에 4대씩
+            for o in p.map(one, xs): a.update(o)
+        i = secrets.token_hex(4); d = {'id': i, 'name': str(b.get('name') or '')[:80] or time.strftime('%m-%d %H:%M'), 't': time.time(), 'who': u, 'n': len(a), 'devs': [x['name'] for x in xs], 'ids': [x['id'] for x in xs], 'data': a}
         with open(spath(i), 'w') as h: json.dump(d, h, ensure_ascii=False)
         return i
     i = await off(go); S.audit(u, 'state.save', name=b.get('name', ''), targets=[x['name'] for x in xs]); return J({'id': i})
@@ -1117,6 +1135,7 @@ async def halt_all():
             except Exception: pass
     for d in C.run.values(): d['stop'] = True
     if FAB and getattr(FAB, 'hstop', None): FAB.hstop.set()
+    if FAB and SY['run']: FAB.sstop.set()
     if FAB:
         for t in FAB.tops.values(): t.stop = True
     for _ in range(60):
@@ -1183,7 +1202,7 @@ def app():
     g('/', index); a.router.add_static('/static', STATIC); p('/api/login', login); p('/api/logout', logout); g('/api/me', me); g('/api/tree', tree)
     g('/api/sessions/{id}', sessions); g('/api/live/{id}', live); p('/api/cap', cap_start); g('/api/cap', cap_list); p('/api/cap/delete', cap_delete); g('/api/cap/{cid}', cap_get); p('/api/cap/{cid}/stop', cap_stop)
     g('/api/cap/{cid}/compare', cap_compare); g('/api/cap/{cid}/zip', cap_zip); g('/api/cap/{cid}/{n:\\d+}/packets', cap_packets); g('/api/cap/{cid}/{n:\\d+}.pcap', cap_file)
-    g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); p('/api/health', health_cancel); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/snapshot', snapshot)
+    g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); g('/api/health/progress', health_prog); p('/api/health', health_cancel); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/snapshot', snapshot)
     g('/api/cap/{cid}/{n:\\d+}/tcp', cap_tcp); g('/api/hostkeys', hostkeys); p('/api/hostkeys', hostkeys); p('/api/password', password)
     g('/api/data', data_get); p('/api/data', data_post); g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/state/{id:[0-9a-f]{8}}', st_get); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); g('/api/overview', overview); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
 

@@ -5,6 +5,29 @@ from cryptography.fernet import Fernet
 ROLES = {'viewer': 1, 'operator': 2, 'admin': 3}   # 조회 / 캡처 / 설정
 
 
+class Sessions(dict):
+    """로그인 세션. 서비스가 재시작해도 로그인이 유지되도록 DB에도 둔다. 토큰은 저장하지 않고 SHA-256만 저장한다."""
+    def __init__(self, store):
+        super().__init__(); self.st = store
+        store.db.execute('delete from session where exp<?', (time.time(),)); store.db.commit()
+        for r in store.db.execute('select * from session').fetchall(): dict.__setitem__(self, r['h'], {'name': r['name'], 'role': r['role'], 'must': r['must'], 'exp': r['exp']})
+
+    @staticmethod
+    def _k(tok): return hashlib.sha256(str(tok).encode()).hexdigest()
+
+    def __setitem__(self, tok, v):
+        k = self._k(tok); dict.__setitem__(self, k, v); self.st.q('insert or replace into session values(?,?,?,?,?)', k, v['name'], v['role'], int(bool(v.get('must'))), v['exp'])
+
+    def get(self, tok, default=None): return dict.get(self, self._k(tok), default)
+
+    def pop(self, tok, default=None):
+        k = self._k(tok); self.st.q('delete from session where h=?', k); return dict.pop(self, k, default)
+
+    def drop(self, name):
+        for k in [k for k, v in self.items() if v['name'] == name]: dict.pop(self, k, None)
+        self.st.q('delete from session where name=?', name)
+
+
 class Store:
     def __init__(self, root):
         os.makedirs(root, mode=0o700, exist_ok=True)
@@ -28,7 +51,8 @@ class Store:
         for c, d in (('off', 'integer default 0'), ('must', 'integer default 0'), ('last', 'real default 0')):
             if c not in have: self.db.execute('alter table user add column %s %s' % (c, d))
         self.db.commit()
-        self.sessions, self.fails = {}, {}
+        self.db.execute('create table if not exists session(h text primary key, name text, role text, must integer, exp real)'); self.db.commit()
+        self.sessions, self.fails = Sessions(self), {}
 
     def q(self, sql, *a):
         with self.lock:
@@ -47,7 +71,7 @@ class Store:
         self.q('insert into user(name,hash,role,must) values(?,?,?,?) on conflict(name) do update set hash=excluded.hash, role=excluded.role, must=excluded.must', name, s + '$' + self._h(pw, s), role, must)
         self.kick(name)
 
-    def kick(self, name): self.sessions = {k: v for k, v in self.sessions.items() if v['name'] != name}
+    def kick(self, name): self.sessions.drop(name)
 
     def users(self): return self.q('select name,role,off,must,last from user order by name')
 

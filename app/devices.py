@@ -17,6 +17,10 @@ def hit(k): STAT[k] += 1; STAT['last'] = time.time()
 AUTH = collections.defaultdict(threading.Lock)      # 같은 장비에 동시에 로그인하면 인증이 실패할 수 있어 한 번에 하나씩
 
 
+GATE = threading.BoundedSemaphore(8)      # 어플라이언스 전체에서 장비로 동시에 나가는 명령 수
+SYNCPAR = 4      # 동기화가 동시에 접속하는 장비 수
+
+
 class SSH:
     """장비 하나에 연결 하나를 유지하고 채널만 새로 연다."""
     def __init__(self, store, host, user, pw):
@@ -59,7 +63,8 @@ class SSH:
 
     def run(self, cmd, timeout=40):
         hit('ssh'); self.busy += 1
-        try: return self._run(cmd, timeout)
+        try:
+            with GATE: return self._run(cmd, timeout)
         finally: self.busy -= 1; self.last = time.time()
 
     def _run(self, cmd, timeout):
@@ -79,7 +84,8 @@ class SSH:
     def cli(self, cmd, timeout=60):
         """NSX CLI 세션 하나를 열어 두고 명령만 이어 보낸다. 명령마다 새로 띄우면 Edge 서비스 코어를 많이 쓴다(실측)."""
         hit('ssh'); self.busy += 1
-        try: return self._cli(cmd, timeout)
+        try:
+            with GATE: return self._cli(cmd, timeout)
         finally: self.busy -= 1; self.last = time.time()
 
     def _cli(self, cmd, timeout):
@@ -161,7 +167,7 @@ class Fabric:
     def __init__(self, store, c):
         self.store, self.c, self.nsx = store, c, NSX(c)
         self.conns, self.lock, self.tree_, self.idx = {}, threading.Lock(), None, {}
-        self.pool, self.tops, self.perf = cf.ThreadPoolExecutor(16), {}, {}
+        self.pool, self.tops, self.perf = cf.ThreadPoolExecutor(16), {}, {}; self.sstop = threading.Event()
         self.cache = __import__('os').path.join(store.root, 'tree.json')
         self.snap, self.topo_, self.raw = {}, (0, None), None
         self.stat, self.via, self.vc, self.vcinv, self.central = {}, {}, {}, {}, None
@@ -379,13 +385,16 @@ class Fabric:
             except Exception as e:
                 base.update(id='x:' + n['id'], kind='edge' if d.get('resource_type') == 'EdgeNode' else 'host', error=str(e)); return base
         def each(n):
+            if self.sstop.is_set(): return None
             r = one(n); done[0] += bool(r)
             if many:        # 장비가 많으면 읽은 장비의 연결은 바로 끊는다
                 with self.lock: k = [self.conns[c] for c in self.conns if r and c[1] == r['ip']]
                 for s in k: s.close()
             if done[0] % 5 == 0 or done[0] == total: step('Reading Edges and hosts (%d of %d)' % (done[0], total))
             return r
-        nodes = [x for x in self.pool.map(each, tn) if x]; step('Reading vCenter'); nodes += self.merge_vc([x for x in nodes if x['kind'] == 'host'], None if full else set())
+        with cf.ThreadPoolExecutor(SYNCPAR) as p: nodes = [x for x in p.map(each, tn) if x]
+        if self.sstop.is_set(): raise RuntimeError('Cancelled. The previous inventory was kept')
+        step('Reading vCenter'); nodes += self.merge_vc([x for x in nodes if x['kind'] == 'host'], None if full else set())
         self.tree_ = {'version': ver.get('product_version'), 'manager': self.c['manager'], 'mgr': mgr, 'edges': [x for x in nodes if x['kind'] == 'edge'], 'hosts': [x for x in nodes if x['kind'] == 'host'], 't': time.time(), 'cost': round(time.time() - t00, 1), 'vc': self.vc}
         self.index()
         return self.tree_
@@ -567,6 +576,13 @@ class Fabric:
                 if m: c['r:' + n + ' Rx pps'] = int(m.group(1)); c['r:' + n + ' Tx pps'] = int(m.group(2))
                 m = re.search(r'Bytes\s*:\s*\n\s*\(In, (?:Out|In-Rate)\)\s*:\s*\((\d+), (\d+)\)(?:\s*\n\s*\(Out, Out-Rate\)\s*:\s*\((\d+))?', b)
                 if m: c['b:' + n + ' Rx Mbps'] = int(m.group(1)); c['b:' + n + ' Tx Mbps'] = int(m.group(3) or m.group(2))
+            nv = sum(1 for z in g if z.endswith(' Current sessions'))
+            if nv > 1:      # VS가 여럿이면 합계를 함께 낸다. 차트는 합계와 상위 값만 그린다
+                g['Total Current sessions'] = sum(v for z, v in g.items() if z.endswith(' Current sessions'))
+                for suf in (' CPS', ' RPS', ' Rx pps', ' Tx pps', ' Rx Mbps', ' Tx Mbps'):
+                    for pre in ('r:', 'b:'):
+                        vs = [v for z, v in c.items() if z.startswith(pre) and z.endswith(suf)]
+                        if vs: c[pre + 'Total' + suf] = sum(vs)
         elif k == 'vmnic':
             o = self.ssh('host', x['host']).run('vsish -e cat /net/pNics/%s/stats' % x['name']); f = lambda n: int((re.search(n + r':(\d+)', o) or [0, 0])[1])
             c = {'rx_bytes': f('Rx Bytes'), 'tx_bytes': f('Tx Bytes'), 'rx_packets': f('Rx Packets'), 'tx_packets': f('Tx Packets'), 'd:Rx drops': f('Rx Dropped') + f('Rx Missed Errors'), 'd:Tx drops': f('Tx Dropped'), 'd:Errors': f('Rx Errors') + f('Tx Errors')}
