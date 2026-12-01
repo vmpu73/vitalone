@@ -171,9 +171,20 @@ def find_sessions(f, q):
 
 class Topo:
     """NSX 구성에서 IP의 위치를 찾는다."""
-    def __init__(self, f):
-        g = f.nsx; S = lambda t: g.all('/policy/api/v1/search/query?query=resource_type:' + t); self.f = f
-        with cf.ThreadPoolExecutor(6) as p: self.vif, self.vms, self.seg, self.nat, self.vs, self.pool, self.lbs, self.t1, self.t0, self.ports = [r.result() for r in [p.submit(g.all, '/api/v1/fabric/vifs'), p.submit(g.all, '/api/v1/fabric/virtual-machines')] + [p.submit(S, t) for t in ('Segment', 'PolicyNatRule', 'LBVirtualServer', 'LBPool', 'LBService', 'Tier1', 'Tier0', 'SegmentPort')]]
+    LISTS = ('vif', 'vms', 'seg', 'nat', 'vs', 'pool', 'lbs', 't1', 't0', 'ports')
+
+    @staticmethod
+    def read(f):
+        """NSX 구성 전체. 동기화할 때만 읽어 저장해 두고, 진단은 저장한 것을 쓴다."""
+        g = f.nsx; S = lambda t: g.all('/policy/api/v1/search/query?query=resource_type:' + t)
+        with cf.ThreadPoolExecutor(6) as p: r = [[r.result() for r in [p.submit(g.all, '/api/v1/fabric/vifs'), p.submit(g.all, '/api/v1/fabric/virtual-machines')] + [p.submit(S, t) for t in ('Segment', 'PolicyNatRule', 'LBVirtualServer', 'LBPool', 'LBService', 'Tier1', 'Tier0', 'SegmentPort')]]][0]
+        cut = lambda L, k: [{q: x[q] for q in k if q in x} for x in L]
+        d = dict(zip(Topo.LISTS, r)); d['vif'] = cut(d['vif'], ('owner_vm_id', 'lport_attachment_id', 'mac_address', 'ip_address_info')); d['vms'] = cut(d['vms'], ('external_id', 'display_name', 'power_state', 'host_id', 'source')); d['ports'] = cut(d['ports'], ('path', 'parent_path', 'attachment', 'display_name'))
+        return d
+
+    def __init__(self, f, raw):
+        self.f = f
+        for k in Topo.LISTS: setattr(self, k, raw[k])
         self.vsip, self.poolp, self.lbp, self.t1p = {}, {x['path']: x for x in self.pool}, {x['path']: x for x in self.lbs}, {x['path']: x for x in self.t1}
         for v in self.vs: self.vsip.setdefault(v.get('ip_address'), []).append(v)
         self.vifip = {}

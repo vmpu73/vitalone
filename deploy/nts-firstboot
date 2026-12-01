@@ -3,7 +3,11 @@
 import ipaddress, os, re, subprocess, sys, xml.etree.ElementTree as ET
 STATE = '/var/lib/nsx-troubleshooter'
 def sh(*a, **k): return subprocess.run(a, check=True, capture_output=True, text=True, **k).stdout
-def fail(m): open('/dev/console', 'w').write('\nNSX Troubleshooter: %s\n' % m); sys.exit(m)
+def fail(m): open('/dev/console', 'w').write('\nVitalOne: %s\n' % m); sys.exit(m)
+# 디스크를 키웠으면 파일 시스템을 늘린다
+try: sh('growpart', '/dev/sda', '1')
+except (subprocess.CalledProcessError, OSError): pass
+else: sh('resize2fs', '/dev/sda1')
 try: x = sh('vmtoolsd', '--cmd', 'info-get guestinfo.ovfEnv')
 except subprocess.CalledProcessError: fail('OVF 속성이 없습니다. vCenter에서 OVF로 배포해야 합니다')
 N = '{http://schemas.dmtf.org/ovf/environment/1}'

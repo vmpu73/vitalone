@@ -1,5 +1,5 @@
 [Unit]
-Description=NSX Troubleshooter initial configuration
+Description=VitalOne initial configuration
 After=open-vm-tools.service systemd-networkd.service
 Wants=open-vm-tools.service
 Before=nsx-troubleshooter.service ssh.service

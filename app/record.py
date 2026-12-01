@@ -1,0 +1,117 @@
+"""기록 보관함 — 화면에 보여 주려고 읽은 값을 저장한다. 지우기 전에는 남고, 용량이 차면 새 기록만 멈춘다."""
+import gzip, json, os, re, secrets, threading, time
+import ff
+
+
+def flat(kind, d):
+    """저장한 표본을 이름과 숫자로 편다."""
+    if kind == 'live': return {k: v for k, v in d.items() if isinstance(v, (int, float))}
+    if kind == 'top':
+        w = max(d['vm'], key=lambda v: v['rdymax'], default=None); o = {'CPU 평균 %': d['cpu']['avg'], 'CPU 가장 바쁜 코어 %': d['cpu']['max'], '메모리 사용 %': d['mem']['used'], 'Balloon MB': d['mem']['balloon'], 'Swap MB': d['mem']['swap'], 'VM 최대 Ready %': w['rdymax'] if w else 0, '드롭 최대 %': max([max(n['rxd'], n['txd']) for n in d['net']] or [0]), '디스크 지연 최대 ms': max([x['gavg'] for x in d['device']] or [0])}
+        for v in sorted(d['vm'], key=lambda v: -v['used'])[:30]: o['VM %s CPU 사용 %%' % v['name']] = v['used']; o['VM %s Ready %%' % v['name']] = v['rdymax']
+        return o
+    if kind == 'core': return {**{'DPDK 코어 %s %%' % z['core']: z['usage'] for z in d['dp']}, **{'서비스 코어 %s %%' % z['core']: z['usage'] for z in d['svc']}, **{'DPDK slowpath 코어 %s pps' % z['core']: z['slowpath'] for z in d['dp']}, **{'서비스 %s %%' % k: v for k, v in (d.get('group') or [])}, **({'메모리 사용 %': d['mem']} if d.get('mem') is not None else {})}
+    return {}
+
+
+class Records:
+    def __init__(self, store):
+        self.s, self.dir, self.lock, self.open, self.full = store, os.path.join(store.root, 'records'), threading.RLock(), {}, False
+        os.makedirs(self.dir, exist_ok=True)
+        store.q('create table if not exists rec(id text primary key, kind text, obj text, name text, t0 real, t1 real, n integer, bytes integer, who text, note text)')
+        for r in store.q('select * from rec'):      # 비정상 종료 때 덜 적힌 크기를 맞춘다
+            p = self.path(r['id'])
+            if not os.path.exists(p): store.q('delete from rec where id=?', r['id'])
+            elif os.path.getsize(p) != r['bytes']: store.q('update rec set bytes=? where id=?', os.path.getsize(p), r['id'])
+
+    def path(self, i):
+        if not re.match(r'^[0-9a-f]{12}$', str(i)): raise ValueError('없는 기록입니다')
+        return os.path.join(self.dir, i + '.gz')
+
+    def used(self): return (self.s.q('select coalesce(sum(bytes),0) b from rec')[0]['b'])
+
+    def quota(self): return int(ff.L['recgb'] * (1 << 30))
+
+    def put(self, kind, obj, name, who, data, t=None, gap=120):
+        """같은 대상의 값이 이어지면 한 기록에 붙인다."""
+        if not (self.s.get('settings') or {}).get('record', 1): return None
+        t = t or time.time(); k = (kind, obj)
+        with self.lock:
+            if self.used() > self.quota(): self.full = True; return None
+            self.full = False; r = self.open.get(k)
+            if not r or t - r['t1'] > gap or t - r['t0'] > 6 * 3600 or not os.path.exists(self.path(r['id'])):
+                if r: self.flush(r)
+                r = self.open[k] = {'id': secrets.token_hex(6), 't0': t, 't1': t, 'n': 0, 'buf': [], 'fl': time.time()}; open(self.path(r['id']), 'wb').close()
+                self.s.q('insert into rec values(?,?,?,?,?,?,?,?,?,?)', r['id'], kind, obj, name, t, t, 0, 0, who, '')
+            r['buf'].append(json.dumps([round(t, 2), data], ensure_ascii=False)); r['n'] += 1; r['t1'] = t
+            if time.time() - r['fl'] > 10 or len(r['buf']) >= 30: self.flush(r)
+            return r['id']
+
+    def one(self, kind, obj, name, who, data):
+        with self.lock:
+            i = self.put(kind, obj, name, who, data, gap=-1); r = self.open.pop((kind, obj), None)
+            if r: self.flush(r)
+            return i
+
+    def flush(self, r):
+        if not r['buf']: return
+        with gzip.open(self.path(r['id']), 'ab', 6) as h: h.write(('\n'.join(r['buf']) + '\n').encode())
+        r['buf'] = []; r['fl'] = time.time(); self.s.q('update rec set t1=?, n=?, bytes=? where id=?', r['t1'], r['n'], os.path.getsize(self.path(r['id'])), r['id'])
+
+    def sweep(self, all_=False):
+        with self.lock:
+            for k, r in list(self.open.items()):
+                if r['buf'] and (all_ or time.time() - r['fl'] > 10): self.flush(r)
+                if all_ or time.time() - r['t1'] > 180: self.open.pop(k, None)
+
+    def list(self):
+        self.sweep(); return self.s.q('select * from rec order by t0 desc limit 2000')
+
+    def rows(self, i):
+        self.sweep(); p = self.path(i)
+        if not os.path.exists(p): raise ValueError('없는 기록입니다')
+        with self.lock, gzip.open(p, 'rt') as h: L = h.read().splitlines()
+        for l in L:
+            try: yield json.loads(l)
+            except ValueError: pass
+
+    def series(self, obj, kind, a, b, mx=1500):
+        """기간 안에 있는 여러 기록을 이어 하나의 시계열로 만든다. 줄일 때는 구간마다 최솟값이 아니라 최댓값을 남긴다."""
+        self.sweep(); o = []
+        for r in self.s.q('select * from rec where obj=? and kind=? and t1>=? and t0<=? order by t0', obj, kind, a, b):
+            for t, d in self.rows(r['id']):
+                if a <= t <= b: o.append((t, flat(kind, d)))
+        o.sort(key=lambda z: z[0]); n, k = len(o), max(1, -(-len(o) // mx))
+        if k > 1:
+            q = []
+            for i in range(0, n, k):
+                g = o[i:i + k]; v = {}
+                for _, d in g:
+                    for x, y in d.items(): v[x] = max(v.get(x, y), y)
+                q.append((g[len(g) // 2][0], v))
+            o = q
+        return {'rows': o, 'n': n, 'step': k}
+
+    def wipe(self, a, b, obj=None, kind=None):
+        """기간 안의 기록을 지운다. 걸쳐 있는 기록은 그 기간의 표본만 빼고 남긴다."""
+        self.sweep(True); cut = gone = 0
+        with self.lock:
+            for r in self.s.q('select * from rec where t1>=? and t0<=?', a, b):
+                if obj and r['obj'] != obj or kind and r['kind'] != kind: continue
+                L = list(self.rows(r['id'])); keep = [x for x in L if not a <= x[0] <= b]
+                if not keep: self.delete([r['id']]); gone += 1
+                elif len(keep) < len(L):
+                    p = self.path(r['id'])
+                    with gzip.open(p + '.tmp', 'wb', 6) as h: h.write(('\n'.join(json.dumps(x, ensure_ascii=False) for x in keep) + '\n').encode())
+                    os.replace(p + '.tmp', p); self.s.q('update rec set t0=?, t1=?, n=?, bytes=? where id=?', keep[0][0], keep[-1][0], len(keep), os.path.getsize(p), r['id']); cut += 1
+            self.full = self.used() > self.quota()
+        return gone, cut
+
+    def delete(self, ids):
+        with self.lock:
+            for i in ids:
+                p = self.path(i); self.s.q('delete from rec where id=?', i)
+                for k, r in list(self.open.items()):
+                    if r['id'] == i: self.open.pop(k)
+                if os.path.exists(p): os.unlink(p)
+            self.full = self.used() > self.quota()

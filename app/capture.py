@@ -1,7 +1,7 @@
 """여러 지점 동시 캡처. pcap은 SSH로 흘려 받아 장비에 파일을 남기지 않는다."""
 import json, os, re, secrets, shlex, shutil, subprocess, tempfile, threading, time
-import analyzer
-MAXP, MAXS, MAXB = 12, 300, 100 << 20
+import analyzer, ff
+MAXP, MAXS, MAXB = ff.L['points'], 300, 100 << 20
 EXPR = re.compile(r'^[A-Za-z0-9 .:/()!=<>&|\[\]-]*$')
 _edge_lock = threading.Lock()
 
@@ -41,7 +41,7 @@ class Captures:
         per = [(i, None) if isinstance(i, str) else (str(i['id']), i.get('expr')) for i in ids]
         if not 1 <= len(per) <= MAXP: raise ValueError('캡처 지점은 1~%d개입니다' % MAXP)
         if not 1 <= secs <= MAXS: raise ValueError('캡처 시간은 1~%d초입니다' % MAXS)
-        if len([1 for d in self.run.values()]) >= 2: raise ValueError('동시에 실행할 수 있는 캡처는 2건입니다')
+        if len(self.run) >= ff.L['caps']: raise ValueError('이 크기(%s)에서 동시에 실행할 수 있는 캡처는 %d건입니다' % (ff.L['name'], ff.L['caps']))
         if shutil.disk_usage(self.dir).free < len(per) * MAXB + (1 << 30): raise ValueError('저장 공간이 부족합니다')
         self.prune(); expr = check_expr(expr); pts = []
         for i, pe in per:

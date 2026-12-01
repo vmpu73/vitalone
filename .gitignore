@@ -8,3 +8,4 @@ evidence/
 .DS_Store
 tests/ui_check.py
 tools/
+docs/img2/

@@ -5,7 +5,8 @@ from store import Store, ROLES
 from devices import Fabric, STAT
 from vsphere import VC, peer
 from capture import Captures
-import diag, inspect_, pkt, tempfile
+import diag, inspect_, pkt, tempfile, ff, copy
+from record import Records
 
 T0 = time.time()
 ROOT = os.environ.get('NT_DATA', os.path.join(os.path.dirname(__file__), '..', 'data'))
@@ -14,6 +15,7 @@ try: VER = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '
 except OSError: VER = '?'
 S = Store(os.path.abspath(ROOT)); FAB = None
 C = Captures(S, lambda: FAB)
+REC = Records(S)
 KEYS = ('manager', 'nsx_user', 'nsx_pw', 'verify', 'same_edge', 'name', 'desc', 'fp', 'edge_user', 'edge_pw', 'edge_root_pw', 'host_pw', 'overrides')
 SECRET = ('nsx_pw', 'edge_pw', 'edge_root_pw', 'host_pw', 'overrides')
 
@@ -59,7 +61,9 @@ async def guard(request, handler):
 
 
 async def login(r):
-    b = await r.json(); t = await off(S.login, b['name'], b['pw'], r.remote); S.audit(b['name'], 'login', ip=r.remote)
+    b = await r.json()
+    if len({s['name'] for s in S.sessions.values() if s['exp'] > time.time()} - {b['name']}) >= ff.L['users']: raise PermissionError('이 크기(%s)에서 동시에 로그인할 수 있는 사용자는 %d명입니다' % (ff.L['name'], ff.L['users']))
+    t = await off(S.login, b['name'], b['pw'], r.remote); S.audit(b['name'], 'login', ip=r.remote)
     x = J({'ok': 1}); x.set_cookie('nt', t, httponly=True, secure=True, samesite='Strict', max_age=sett()['session_h'] * 3600); return x
 
 
@@ -78,12 +82,153 @@ def fab():
 
 @need('viewer')
 async def tree(r):
+    fab()
+    if r.query.get('refresh'): await sync_run(r['u']['name'], 'all')
     f = fab()
-    if not f.tree_ and r.query.get('cached'): return J({'none': 1})
-    if not f.tree_ or (r.query.get('refresh') and time.time() - f.tree_['t'] > 5):
-        async with r.app['tlock']:
-            await off(f.build)
-    return J(f.tree_)
+    if not f.tree_: return J({'none': 1})
+    return J(dict(f.tree_, vc={k: {a: b for a, b in v.items() if a not in ('vms',)} | {'nvm': len(v.get('vms', []))} for k, v in (f.tree_.get('vc') or {}).items()}))
+
+
+SY = {'run': False, 'step': '', 'err': '', 't0': 0, 'id': 0}
+
+
+async def sync_run(who, scope):
+    if SY['run']: raise ValueError('이미 동기화하고 있습니다')
+    if scope not in ('all', 'nsx') and scope not in fab().vcs: raise ValueError('없는 대상입니다')
+    SY.update(run=True, step='시작합니다', err='', t0=time.time(), id=SY['id'] + 1)
+    try:
+        async with app_lock():
+            d = await off(fab().sync, scope, lambda s: SY.update(step=s)); d['who'] = who; h = (S.get('syncs') or [])[:99]; S.put('syncs', [d] + h); S.audit(who, 'inventory.sync', scope=scope, sec=d['sec'], api=d['api'], ssh=d['ssh'], vc=d['vc']); return d
+    except Exception as e:
+        SY['err'] = str(e) or type(e).__name__; S.put('syncs', [{'t': time.time(), 'scope': scope, 'sec': round(time.time() - SY['t0'], 1), 'who': who, 'fail': SY['err']}] + (S.get('syncs') or [])[:99]); raise
+    finally: SY['run'] = False
+
+
+TL = asyncio.Lock()
+
+
+def app_lock(): return TL
+
+
+@need('operator')
+async def sync_post(r):
+    b = await r.json(); fab()
+    if b.get('disconnect'): [await w.close() for L in list(LIVE.values()) for w in list(L)]; await off(fab().reap, -1, True); S.audit(r['u']['name'], 'disconnect'); return J({'ok': 1})
+    if SY['run']: raise ValueError('이미 동기화하고 있습니다')
+    if (b.get('scope') or 'all') not in ('all', 'nsx', *fab().vcs): raise ValueError('없는 대상이거나 수집을 중지한 vCenter입니다')
+    async def go():
+        try: await sync_run(r['u']['name'], b.get('scope') or 'all')
+        except Exception: pass
+    SY['task'] = asyncio.create_task(go()); await asyncio.sleep(.05); return J({'ok': 1})
+
+
+@need('viewer')
+async def sync_get(r): return J(dict({k: SY[k] for k in ('run', 'step', 'err', 't0', 'id')}, now=time.time(), hist=S.get('syncs') or [], ff=ff.L, all=ff.ALL, cnt=(FAB.tree_ or {}).get('cnt') if FAB else None, over=(FAB.tree_ or {}).get('over', '') if FAB else '', t=(FAB.tree_ or {}).get('t') if FAB else None))
+
+
+@need('viewer')
+async def rec_list(r): return J({'rows': REC.list(), 'used': REC.used(), 'quota': REC.quota(), 'full': REC.full})
+
+
+@need('viewer')
+async def rec_get(r):
+    """기록 다시 보기. 값이 많으면 고르게 줄여 보낸다."""
+    i = r.match_info['id']; a, b, mx = float(r.query.get('a', 0)), float(r.query.get('b', 9e12)), min(5000, int(r.query.get('max', 1500))); m = S.q('select * from rec where id=?', i)
+    if not m: raise ValueError('없는 기록입니다')
+    def go():
+        L = [x for x in REC.rows(i) if a <= x[0] <= b]; k = max(1, -(-len(L) // mx))
+        if m[0]['kind'] == 'top': L = [[t, {'cpu': d['cpu'], 'mem': d['mem'], 'worst': max([v['rdymax'] for v in d['vm']] or [0])}] for t, d in L]
+        if k > 1 and m[0]['kind'] in ('live', 'top', 'core'):
+            # 줄일 때 순간 최고값이 사라지지 않게 구간마다 값이 가장 큰 표본을 남긴다
+            s = lambda x: max([v for v in (x[1].values() if m[0]['kind'] == 'live' else [x[1]['cpu']['avg']] if m[0]['kind'] == 'top' else [z['usage'] for z in x[1]['svc']] or [0]) if isinstance(v, (int, float))] or [0]); L = [max(L[q:q + k], key=s) for q in range(0, len(L), k)]
+        return {'meta': m[0], 'rows': L, 'step': k}
+    return J(await off(go))
+
+
+@need('viewer')
+async def rec_at(r):
+    i, t = r.match_info['id'], float(r.query['t']); x = await off(lambda: min(REC.rows(i), key=lambda z: abs(z[0] - t), default=None))
+    if not x: raise ValueError('없는 기록입니다')
+    return J({'t': x[0], 'd': x[1]})
+
+
+@need('viewer')
+async def rec_csv(r):
+    i = r.match_info['id']; m = S.q('select * from rec where id=?', i)
+    if not m: raise ValueError('없는 기록입니다')
+    def go():
+        from record import flat
+        R = [(t, flat(m[0]['kind'], d)) for t, d in REC.rows(i)]
+        c = []; [c.append(q) for _, d in R for q in d if q not in c]; e = lambda v: '"' + str(v).replace('"', '""') + '"'
+        return '\ufeff' + '\r\n'.join([','.join(['"시각"'] + [e(q) for q in c])] + [','.join([e(time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)))] + [e(d.get(q, '')) for q in c]) for t, d in R])
+    S.audit(r['u']['name'], 'record.csv', id=i); return web.Response(body=(await off(go)).encode(), headers={'Content-Disposition': 'attachment; filename="record-%s.csv"' % i, 'Content-Type': 'text/csv; charset=utf-8'})
+
+
+@need('viewer')
+async def met_objs(r):
+    """저장된 값이 있는 대상"""
+    REC.sweep(); return J(S.q("select obj,kind,max(name) name,min(t0) t0,max(t1) t1,sum(n) n,count(*) c from rec where kind in ('live','top','core') group by obj,kind order by t1 desc"))
+
+
+def span(r):
+    a, b = float(r.query['a']), float(r.query['b'])
+    if not b > a or b - a > 400 * 86400: raise ValueError('기간이 올바르지 않습니다')
+    return a, b
+
+
+@need('viewer')
+async def met_get(r): a, b = span(r); return J(await off(REC.series, r.query['obj'], r.query['kind'], a, b, min(5000, int(r.query.get('max', 1500)))))
+
+
+@need('viewer')
+async def met_export(r):
+    """여러 대상, 여러 항목을 한 파일로. 줄이지 않은 원래 표본을 내보낸다."""
+    a, b = span(r); S_ = json.loads(r.query['s'])[:30]; fm = r.query.get('f', 'csv')
+    def go():
+        o = []
+        for x in S_:
+            for t, d in REC.series(x['obj'], x['kind'], a, b, 10 ** 9)['rows']:
+                for k, v in d.items():
+                    if not x.get('m') or k in x['m']: o.append((t, x.get('name', ''), k, v))
+        o.sort()
+        if fm == 'json': return json.dumps([{'time': time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(t)), 'object': n, 'metric': k, 'value': v} for t, n, k, v in o], ensure_ascii=False, indent=0)
+        e = lambda v: '"' + str(v).replace('"', '""') + '"'; return '\ufeff"시각","대상","항목","값"\r\n' + '\r\n'.join(','.join((e(time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t))), e(n), e(k), str(v))) for t, n, k, v in o)
+    if fm not in ('csv', 'json'): raise ValueError('내보낼 수 없는 형식입니다')
+    S.audit(r['u']['name'], 'metrics.export', n=len(S_), f=fm); return web.Response(body=(await off(go)).encode(), headers={'Content-Disposition': 'attachment; filename="vitalone-%s.%s"' % (time.strftime('%Y%m%d-%H%M%S'), fm), 'Content-Type': 'text/csv; charset=utf-8' if fm == 'csv' else 'application/json'})
+
+
+@need('viewer')
+async def rec_zip(r):
+    """선택한 기록을 원본 그대로 묶는다."""
+    ids = r.query.get('ids', '').split(',')[:300]; fd, p = tempfile.mkstemp(dir=REC.dir, suffix='.zip'); os.close(fd)
+    def go():
+        REC.sweep(True)
+        with zipfile.ZipFile(p, 'w', zipfile.ZIP_STORED) as z:
+            for i in ids:
+                m = S.q('select * from rec where id=?', i)
+                if m and os.path.exists(REC.path(i)): z.writestr(i + '.json', json.dumps(m[0], ensure_ascii=False, indent=1)); z.write(REC.path(i), i + '.jsonl.gz')
+    try:
+        await off(go); S.audit(r['u']['name'], 'record.zip', n=len(ids)); w = web.StreamResponse(headers={'Content-Disposition': 'attachment; filename="records-%s.zip"' % time.strftime('%Y%m%d-%H%M%S'), 'Content-Type': 'application/zip', 'Content-Length': str(os.path.getsize(p))}); await w.prepare(r)
+        with open(p, 'rb') as h:
+            while True:
+                b = h.read(1 << 18)
+                if not b: break
+                await w.write(b)
+        await w.write_eof(); return w
+    finally: os.unlink(p)
+
+
+@need('operator')
+async def rec_post(r):
+    b = await r.json()
+    if b.get('wipe'):
+        a, z = float(b['a']), float(b['b'])
+        if not z > a: raise ValueError('기간이 올바르지 않습니다')
+        g, c = await off(REC.wipe, a, z, b.get('obj') or None, b.get('kind') or None); S.audit(r['u']['name'], 'record.wipe', a=a, b=z, obj=b.get('obj', ''), gone=g, cut=c); return J({'gone': g, 'cut': c})
+    if b.get('delete'): await off(REC.delete, [str(i) for i in b['delete']][:500]); S.audit(r['u']['name'], 'record.delete', n=len(b['delete']))
+    elif b.get('id'): S.q('update rec set note=? where id=?', str(b.get('note', ''))[:200], str(b['id']))
+    else: raise ValueError('잘못된 요청')
+    return J({'ok': 1})
 
 
 def target(r):
@@ -119,7 +264,8 @@ async def ready():
 
 @need('viewer')
 async def health(r):
-    async with r.app['hlock']: return J(await off(diag.health, await ready()))
+    async with r.app['hlock']:
+        d = await off(diag.health, await ready()); n = lambda s: sum(z['sev'] == s for z in d['find']); await off(REC.one, 'health', 'health', '현황 점검 — 문제 %d, 주의 %d' % (n('bad'), n('warn')), r['u']['name'], d); return J(d)
 
 
 @need('viewer')
@@ -127,7 +273,8 @@ async def find(r): return J(await off(diag.find_sessions, await ready(), dict(r.
 
 
 @need('viewer')
-async def diagnose(r): return J(await off(diag.diagnose, await ready(), dict(r.query)))
+async def diagnose(r):
+    d = await off(diag.diagnose, await ready(), dict(r.query)); q = r.query; await off(REC.one, 'diag', 'diag', '%s → %s %s %s' % (q.get('src'), q.get('dst'), q.get('proto', 'tcp'), q.get('port', '')), r['u']['name'], d); return J(dict(d, at=fab().tree_.get('t')))
 
 
 @need('operator')
@@ -183,7 +330,7 @@ async def topper(i):
         try:
             f = fab(); h = f.idx.get(i[4:])
             if not h or h['kind'] != 'host': raise ValueError('없는 호스트입니다')
-            t, d = await off(f.top(h).next, last); last = t; msg = {'t': t, 'top': d}
+            t, d = await off(f.top(h).next, last); last = t; msg = {'t': t, 'top': d}; await off(REC.put, 'top', h['id'], h['name'], WHO.get(i, ''), d, t)
         except Exception as e: msg = {'t': time.time(), 'error': str(e) or type(e).__name__}; await asyncio.sleep(3)
         for w in list(LIVE.get(i, ())):
             try: await asyncio.wait_for(w.send_json(msg), 3)
@@ -195,7 +342,10 @@ async def topper(i):
 LIVE = {}      # 대상별 수집기 하나를 여러 화면이 함께 쓴다
 
 
-IVS = {}
+IVS, WHO = {}, {}
+
+
+def label(x): return '%s / %s / %s' % (x.get('edge_name'), x.get('router'), x['name']) if x['kind'] == 'lif' else '%s.%s' % (x['vm'], x['name']) if x['kind'] == 'vnic' else '%s / %s' % (x['host_name'], x['name']) if x.get('host_name') else x['name']
 
 
 async def poller(i):
@@ -220,6 +370,7 @@ async def poller(i):
                     elif k.startswith('b:'): out[k[2:]] = d * 8e-6
                     elif k.startswith('r:'): out[k[2:]] = d
                     elif k.startswith('d:') and (d > 0 or not k.startswith('d:rx_') and not k.startswith('d:tx_')): out['드롭 %s/s' % k[2:]] = d
+            if out: await off(REC.put, 'live', i, label(x), WHO.get(i, ''), {k: round(v, 3) for k, v in out.items()}, t)
             prev = (t, c); msg = {'t': t, 'v': {k: round(v, 3) for k, v in out.items()}, 'cost': round(t - t0, 2)}
         except Exception as e:
             msg = {'t': time.time(), 'error': str(e) or type(e).__name__, 'cost': round(time.time() - t0, 2)}
@@ -234,8 +385,8 @@ async def poller(i):
 async def live(r):
     top = bool(r.query.get('top')); x = target(r); iv = min(30, max(1, float(r.query.get('iv', 2)))); ws = web.WebSocketResponse(heartbeat=20); await ws.prepare(r)
     i = ('top:' if top else '') + x['id']; first = i not in LIVE
-    if first and len(LIVE) >= 12: await ws.send_json({'t': time.time(), 'error': '동시에 볼 수 있는 대상은 12개입니다', 'cost': 0}); await ws.close(); return ws
-    LIVE.setdefault(i, set()).add(ws); IVS.setdefault(i, {})[ws] = iv
+    if first and len(LIVE) >= ff.L['live']: await ws.send_json({'t': time.time(), 'error': '이 크기(%s)에서 동시에 볼 수 있는 대상은 %d개입니다' % (ff.L['name'], ff.L['live']), 'cost': 0}); await ws.close(); return ws
+    WHO[i] = r['u']['name']; LIVE.setdefault(i, set()).add(ws); IVS.setdefault(i, {})[ws] = iv
     if first: asyncio.create_task(topper(i) if top else poller(i))
     tok = r.cookies.get('nt', '')
     try:
@@ -318,7 +469,8 @@ def okaddr(a): return bool(a) and all(ch.isalnum() or ch in '.-' for ch in a)
 def commit(r, c, what):
     if C.run: raise ValueError('캡처가 끝난 뒤 바꿀 수 있습니다')
     p = os.path.join(S.root, 'tree.json')
-    if os.path.exists(p): os.unlink(p)
+    if os.path.exists(p) and (S.get('target') or {}).get('manager') != c.get('manager'): os.unlink(p)
+    if len(c.get('vcenters') or []) > ff.L['vcs']: raise ValueError('이 크기(%s)에서 등록할 수 있는 vCenter는 %d대입니다' % (ff.L['name'], ff.L['vcs']))
     S.put('target', c); load(); S.audit(r['u']['name'], 'source.' + what, manager=c.get('manager', ''))
 
 
@@ -392,7 +544,7 @@ async def unlock(r):
 async def edgecores(r):
     x = target(r)
     if x['kind'] != 'edge' or x.get('error'): raise ValueError('Edge를 선택하십시오')
-    return J(await off(inspect_.cores, fab(), x))
+    d = await off(inspect_.cores, fab(), x); await off(REC.put, 'core', x['id'], x['name'], r['u']['name'], {k: d[k] for k in ('dp', 'svc', 'proc', 'group', 'mem') if k in d}); return J(d)
 
 
 @need('viewer')
@@ -458,8 +610,8 @@ async def pk_up(r):
         if os.path.exists(tmp): os.unlink(tmp)
 
 
-SDEF = {'banner': '', 'session_h': 8, 'pw_min': 10, 'lock_n': 5, 'lock_min': 5, 'keep': 200, 'cap_secs': 15, 'cap_snap': 256, 'auto': 0, 'refresh_min': 30, 'idle_s': 60, 'live_min': 10}
-SLIM = {'session_h': (1, 24), 'pw_min': (10, 64), 'lock_n': (3, 10), 'lock_min': (1, 60), 'keep': (10, 1000), 'cap_secs': (1, 300), 'refresh_min': (5, 240), 'auto': (0, 1), 'idle_s': (15, 600), 'live_min': (1, 120)}
+SDEF = {'banner': '', 'session_h': 8, 'pw_min': 10, 'lock_n': 5, 'lock_min': 5, 'keep': 200, 'cap_secs': 15, 'cap_snap': 256, 'record': 1, 'idle_s': 60, 'live_min': 10}
+SLIM = {'session_h': (1, 24), 'pw_min': (10, 64), 'lock_n': (3, 10), 'lock_min': (1, 60), 'keep': (10, 1000), 'cap_secs': (1, 300), 'record': (0, 1), 'idle_s': (15, 600), 'live_min': (1, 120)}
 
 
 def sett(): return dict(SDEF, **(S.get('settings') or {}))
@@ -507,7 +659,7 @@ async def about(r):
     import shutil, platform
     u = shutil.disk_usage(S.root); n = sum(os.path.getsize(os.path.join(a, f)) for a, _, fs in os.walk(C.dir) for f in fs)
     v = await off(lambda: pkt.run(['-v']).split('\n')[0]) if pkt.TS else '없음'
-    return J({'version': VER, 'python': platform.python_version(), 'tshark': v, 'disk_free': u.free, 'disk_total': u.total, 'caps': len(S.q('select id from cap')), 'cap_bytes': n, 'up': time.time() - T0, 'objects': len(FAB.idx) if FAB else 0})
+    return J({'version': VER, 'python': platform.python_version(), 'tshark': v, 'disk_free': u.free, 'disk_total': u.total, 'caps': len(S.q('select id from cap')), 'cap_bytes': n, 'up': time.time() - T0, 'objects': len(FAB.idx) if FAB else 0, 'ff': ff.L, 'rec': REC.used(), 'recq': REC.quota(), 'cpu': os.cpu_count()})
 
 
 @need('admin')
@@ -518,7 +670,7 @@ async def bundle(r):
         z.writestr('config.json', json.dumps({k: c.get(k) for k in ('manager', 'nsx_user', 'edge_user', 'same_edge', 'verify')} | {'vcenters': [{k: v.get(k) for k in ('addr', 'user')} for v in c.get('vcenters') or []], 'settings': sett(), 'version': VER}, ensure_ascii=False, indent=1))
         z.writestr('audit.json', json.dumps(S.q('select * from audit order by t desc limit 2000'), ensure_ascii=False, indent=1)); z.writestr('users.json', json.dumps(S.users(), ensure_ascii=False, indent=1))
         if FAB and FAB.tree_: z.writestr('nodes.json', json.dumps([{k: x.get(k) for k in ('name', 'kind', 'ip', 'via', 'why', 'nossh', 'error', 'version')} for x in FAB.tree_['edges'] + FAB.tree_['hosts']], ensure_ascii=False, indent=1))
-    return web.Response(body=b.getvalue(), headers={'Content-Disposition': 'attachment; filename="hopsight-support-%s.zip"' % time.strftime('%Y%m%d-%H%M%S'), 'Content-Type': 'application/zip'})
+    return web.Response(body=b.getvalue(), headers={'Content-Disposition': 'attachment; filename="vitalone-support-%s.zip"' % time.strftime('%Y%m%d-%H%M%S'), 'Content-Type': 'application/zip'})
 
 
 @need('viewer')
@@ -574,7 +726,7 @@ async def changes(r):
             out.append({'t': (x.get('last_reported_time') or x.get('_last_modified_time') or 0) / 1000, 'src': 'NSX', 'sev': 'ok' if x.get('status') == 'RESOLVED' else 'bad' if x.get('severity') in ('CRITICAL', 'HIGH') else 'warn', 'kind': '알람', 'obj': x.get('node_display_name') or x.get('entity_id', ''), 'msg': '%s — %s%s' % (x.get('event_type_display_name') or x.get('event_type'), x.get('summary') or x.get('description', ''), ' (해소됨)' if x.get('status') == 'RESOLVED' else ''), 'who': ''})
     def app_():
         for x in S.q('select * from audit where t>? order by t desc limit 300', a):
-            if x['what'] not in ('login',): out.append({'t': x['t'], 'src': 'HopSight', 'sev': 'info', 'kind': '작업', 'obj': '', 'msg': x['what'] + ' ' + x['detail'][:160], 'who': x['who']})
+            if x['what'] not in ('login',): out.append({'t': x['t'], 'src': 'VitalOne', 'sev': 'info', 'kind': '작업', 'obj': '', 'msg': x['what'] + ' ' + x['detail'][:160], 'who': x['who']})
     def go():
         js_ = [('NSX 변경', nsx, ()), ('NSX 알람', al, ()), ('작업', app_, ())] + [('vCenter ' + v.c['addr'], vc, (i, v)) for i, v in f.vcs.items()]
         for n, j in [(n, f.pool.submit(fn, *k)) for n, fn, k in js_]:
@@ -718,14 +870,15 @@ async def policy(r):
 
 
 @need('viewer')
-async def conn(r): return J(dict(STAT, open=FAB.opened() if FAB else 0, live=len(LIVE), cap=len(C.run)))
+async def conn(r): return J(dict(STAT, open=FAB.opened() if FAB else 0, live=len(LIVE), cap=len(C.run), sync=SY['run'], rec=len(REC.open), full=REC.full, t=(FAB.tree_ or {}).get('t') if FAB else None))
 
 
 async def reaper(app):
     while True:
         await asyncio.sleep(5)
         try:
-            if FAB: await off(FAB.reap, sett()['idle_s'])
+            await off(REC.sweep)
+            if FAB and not SY['run']: await off(FAB.reap, sett()['idle_s'])
         except Exception: pass
 
 
@@ -833,6 +986,7 @@ async def off_bg(f): return await off(f)
 
 async def down(app):
     for d in C.run.values(): d['stop'] = True
+    await off(REC.sweep, True)
     for _ in range(60):
         if not C.run: break
         await asyncio.sleep(.5)
@@ -845,7 +999,7 @@ def app():
     g('/api/cap/{cid}/compare', cap_compare); g('/api/cap/{cid}/zip', cap_zip); g('/api/cap/{cid}/{n:\\d+}/packets', cap_packets); g('/api/cap/{cid}/{n:\\d+}.pcap', cap_file)
     g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/snapshot', snapshot)
     g('/api/cap/{cid}/{n:\\d+}/tcp', cap_tcp); g('/api/hostkeys', hostkeys); p('/api/hostkeys', hostkeys); p('/api/password', password)
-    g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); g('/api/overview', overview); g('/api/probe', probe); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
+    g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); g('/api/overview', overview); g('/api/probe', probe); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
 
 
 if __name__ == '__main__':

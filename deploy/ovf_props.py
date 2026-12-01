@@ -7,13 +7,25 @@ for k, t, l, c, p in PR:
     if c != cat: ps += '<Category>%s</Category>\n' % c; cat = c
     ps += '<Property ovf:key="%s" ovf:type="%s"%s ovf:userConfigurable="true"><Label>%s</Label></Property>\n' % (k, t, ' ovf:password="true" ovf:qualifiers="MinLen(10)"' if p else ' ovf:value=""', l)
 s = re.sub(r'<(\w+:)?ProductSection.*?</(\w+:)?ProductSection>', '', s, flags=re.S)
-sec = '<ProductSection ovf:required="false"><Info>NSX Troubleshooter</Info><Product>NSX Troubleshooter</Product><Version>%s</Version>\n%s</ProductSection>\n' % (ver, ps)
+sec = '<ProductSection ovf:required="false"><Info>VitalOne</Info><Product>VitalOne</Product><Version>%s</Version>\n%s</ProductSection>\n' % (ver, ps)
 m = re.search(r'<VirtualHardwareSection[^>]*>', s); tag = m.group(0)
 s = s.replace(tag, re.sub(r'\s+ovf:transport="[^"]*"', '', tag)[:-1] + ' ovf:transport="com.vmware.guestInfo">', 1)
-s = s.replace('</VirtualSystem>', sec + '</VirtualSystem>', 1); s = re.sub(r'<vmw:ExtraConfig[^>]*vmw:key="(guestinfo|nvram|migrate)[^>]*/>\s*', '', s); s = re.sub(r'<File ovf:href="[^"]*\.nvram"[^>]*/>\s*', '', s)
-s = s.replace('nts-build', 'nsx-troubleshooter') if 'nts-build-disk' in s else s
-for p in glob.glob(os.path.dirname(f) + '/nts-build*.vmdk'): os.rename(p, p.replace('nts-build-', 'nsx-troubleshooter-'))
-nv = re.search(r'<File[^>]*nvram', s); assert not nv; os.remove(f); f = os.path.dirname(f) + '/nsx-troubleshooter.ovf'; open(f, 'w').write(s)
+# Form factor — 배포할 때 고르면 vCPU와 메모리가 정해진다
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'app')); import ff
+it = re.findall(r'[ \t]*<Item>.*?</Item>\s*', s, re.S); cpu = next(x for x in it if '<rasd:ResourceType>3</rasd:ResourceType>' in x); mem = next(x for x in it if '<rasd:ResourceType>4</rasd:ResourceType>' in x)
+for x, q in ((cpu, 1), (mem, 1024)):
+    n = ''
+    for z in ff.ALL:
+        v = z['cpu'] if x is cpu else z['ram'] * 1024; y = x.replace('<Item>', '<Item ovf:configuration="%s">' % z['key'], 1); y = re.sub(r'(<rasd:VirtualQuantity>)\d+', r'\g<1>%d' % v, y); y = re.sub(r'(<rasd:ElementName>)[^<]*', r'\g<1>%s' % ('%d virtual CPU(s)' % v if x is cpu else '%dMB of memory' % v), y); n += y
+    s = s.replace(x, n, 1)
+s = re.sub(r'<vmw:CoresPerSocket[^>]*>\d+</vmw:CoresPerSocket>\s*', '', s)
+dep = '<DeploymentOptionSection><Info>Form factor</Info>\n' + ''.join('<Configuration ovf:id="%s"%s><Label>%s — %d vCPU, %d GB</Label><Description>호스트 %s, VM %s, Edge %d, T1 %d, 세그먼트 %s, 가상 서버 %s, vCenter %d. 동시 실시간 %d, 기록 %d GB. 권장 디스크 %d GB</Description></Configuration>\n' % (z['key'], ' ovf:default="true"' if z['key'] == 'small' else '', z['name'], z['cpu'], z['ram'], format(z['hosts'], ','), format(z['vms'], ','), z['edges'], z['t1'], format(z['segs'], ','), format(z['vs'], ','), z['vcs'], z['live'], z['recgb'], z['disk']) for z in ff.ALL) + '</DeploymentOptionSection>\n'
+s = re.sub(r'(<VirtualSystem[ >])', lambda m: dep + m.group(1), s, count=1)
+s = s.replace('</VirtualSystem>', sec + '</VirtualSystem>', 1); s = re.sub(r'<vmw:ExtraConfig[^>]*vmw:key="(guestinfo|nvram|migrate|pciBridge)[^>]*/>\s*', '', s); s = re.sub(r'<File ovf:href="[^"]*\.nvram"[^>]*/>\s*', '', s)
+s = s.replace('nts-build', 'vitalone') if 'nts-build-disk' in s else s
+for p in glob.glob(os.path.dirname(f) + '/nts-build*.vmdk'): os.rename(p, p.replace('nts-build-', 'vitalone-'))
+for q in glob.glob(os.path.dirname(f) + '/*.vmdk'): s = re.sub(r'(<File ovf:href="%s"[^>]*ovf:size=")\d+' % re.escape(os.path.basename(q)), r'\g<1>%d' % os.path.getsize(q), s)  # 내보내기는 가상 디스크 크기를 적는다 — vSphere Client 진행률이 어긋난다
+nv = re.search(r'<File[^>]*nvram', s); assert not nv; os.remove(f); f = os.path.dirname(f) + '/vitalone.ovf'; open(f, 'w').write(s)
 fs = [f] + sorted(glob.glob(os.path.dirname(f) + '/*.vmdk')); h = lambda p: hashlib.file_digest(open(p, 'rb'), 'sha256').hexdigest()
 mf = re.sub(r'\.ovf$', '.mf', f); open(mf, 'w').write(''.join('SHA256(%s)= %s\n' % (os.path.basename(p), h(p)) for p in fs))
 with tarfile.open(out, 'w', format=tarfile.USTAR_FORMAT) as t:

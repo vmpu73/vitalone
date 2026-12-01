@@ -1,5 +1,5 @@
 [Unit]
-Description=HopSight
+Description=VitalOne
 After=network-online.target nts-firstboot.service
 Wants=network-online.target
 Requires=nts-firstboot.service
@@ -19,6 +19,6 @@ UMask=0077
 Restart=always
 RestartSec=5
 TimeoutStopSec=45
-MemoryMax=6G
+MemoryMax=80%
 [Install]
 WantedBy=multi-user.target

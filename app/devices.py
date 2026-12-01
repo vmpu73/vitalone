@@ -163,7 +163,7 @@ class Fabric:
         self.conns, self.lock, self.tree_, self.idx = {}, threading.Lock(), None, {}
         self.pool, self.tops, self.perf = cf.ThreadPoolExecutor(16), {}, {}
         self.cache = __import__('os').path.join(store.root, 'tree.json')
-        self.snap, self.topo_ = {}, (0, None)
+        self.snap, self.topo_, self.raw = {}, (0, None), None
         self.stat, self.via, self.vc, self.vcinv, self.central = {}, {}, {}, {}, None
         self.mem, self.ovc, self.hlocks, self.lazy = {}, (0, None), collections.defaultdict(threading.Lock), False      # mem: 실행할 때 받은 암호(디스크에 쓰지 않는다)
         self.vcs = {v['id']: VC(v) for v in c.get('vcenters') or [] if not v.get('off')}
@@ -283,40 +283,77 @@ class Fabric:
             if not t or t.stop: t = self.tops[h['id']] = Esxtop(self.esx(h['ip']))
             return t
 
-    def reap(self, sec):
+    def reap(self, sec, force=False):
         """쓰지 않는 연결을 끊는다 — 운영 장비에 세션과 CLI 프로세스를 남기지 않는다."""
         for s in list(self.conns.values()) + ([self.central] if self.central else []):
-            if s.idle(sec): s.close()
+            if s.idle(sec) or force and s.t: s.close()
         for v in self.vcs.values():
-            if v.s and not v.busy and time.time() - v.last > sec: v.close()
+            if v.s and (force or not v.busy and time.time() - v.last > sec): v.close()
+        if force:
+            for t in self.tops.values(): t.stop = True
 
     def opened(self): return sum(bool(s.t and s.t.is_active()) for s in list(self.conns.values()) + ([self.central] if self.central else [])) + sum(bool(v.s) for v in self.vcs.values()) + sum(not t.stop for t in self.tops.values())
 
     def save(self):
-        with open(self.cache + '.tmp', 'w') as h: json.dump({'tree': self.tree_, 'via': self.via, 'lazy': self.lazy}, h, ensure_ascii=False)
+        with open(self.cache + '.tmp', 'w') as h: json.dump({'tree': self.tree_, 'via': self.via, 'lazy': self.lazy, 'raw': self.raw}, h, ensure_ascii=False)
         __import__('os').replace(self.cache + '.tmp', self.cache)
 
     def restore(self):
         """마지막으로 읽은 목록을 쓴다. 시작하거나 로그인할 때 장비에 접속하지 않는다."""
         try: d = json.load(open(self.cache))
         except (OSError, ValueError): return
-        if d['tree'].get('manager') != self.c['manager']: return
+        if d['tree'].get('manager') != self.c['manager'] or not d.get('raw'): return
         self.tree_, self.via, self.lazy, self.vc = d['tree'], d['via'], d['lazy'], d['tree'].get('vc') or {}; self.vcinv = {i: v for i, v in self.vc.items() if v.get('hosts') and i in self.vcs}; idx = {}
         def walk(x):
             idx[x['id']] = x
             for y in x.get('children', []): walk(y)
         for x in self.tree_['mgr'] + self.tree_['edges'] + self.tree_['hosts']: walk(x)
         self.idx = idx
+        if d.get('raw'):
+            import diag
+            self.raw = d['raw']; self.topo_ = (self.tree_['t'], diag.Topo(self, self.raw))
 
     def topo(self):
-        """세그먼트, NAT, VS, Pool, VIF 전체. 수천 개면 무거우므로 60초 동안 다시 쓴다."""
-        with self.hlocks['topo']:
-            if time.time() - self.topo_[0] > 60:
-                import diag
-                self.topo_ = (time.time(), diag.Topo(self))
-            return self.topo_[1]
+        """동기화할 때 저장한 NSX 구성(세그먼트, NAT, VS, Pool, VIF)"""
+        if not self.topo_[1]: raise RuntimeError('인벤토리를 먼저 동기화하십시오(Sync Inventory)')
+        return self.topo_[1]
 
-    def build(self):
+    def sync(self, scope='all', step=lambda *a: None):
+        """인벤토리 동기화. scope: all, nsx, vCenter id. 끝나면 모든 연결을 끊는다."""
+        import diag, ff
+        t0, c0, old = time.time(), dict(STAT), {i: (x['kind'], x['name']) for i, x in self.idx.items() if x['kind'] in ('edge', 'host', 'vm', 'sr', 'lb')}
+        if not self.tree_: scope = 'all'
+        try:
+            with self.hlocks['sync']:
+                if scope in ('all', 'nsx'):
+                    step('NSX 구성을 읽는 중입니다'); raw = diag.Topo.read(self); n = self.nsx.all('/api/v1/transport-nodes'); kind = lambda x: (x.get('node_deployment_info') or {}).get('resource_type')
+                    c = {'segs': len(raw['seg']), 'vs': len(raw['vs']), 't1': len(raw['t1']), 'edges': sum(kind(x) == 'EdgeNode' for x in n), 'hosts': sum(kind(x) == 'HostNode' for x in n), 'vcs': len(self.vcs)}
+                    over, hard = ff.check(c)
+                    if hard: raise RuntimeError('이 크기(%s)로 관리할 수 있는 범위를 넘어 동기화하지 않았습니다 — %s. 더 큰 크기로 배포하십시오' % (ff.L['name'], ff.say(hard)))
+                    step('Edge와 호스트를 읽는 중입니다'); self.build(scope == 'all', step); self.topo_ = (time.time(), diag.Topo(self, raw)); self.raw = raw
+                else:
+                    step('vCenter를 읽는 중입니다'); hs = [x for x in self.tree_['hosts'] if not x.get('nonsx')]
+                    for x in hs:
+                        x['children'] = [y for y in x['children'] if y['kind'] != 'vm' or y.get('children')]
+                        for y in [x] + [y for y in x['children'] if y['kind'] == 'vm']:
+                            for k in ('vc', 'mo', 'on', 'down'): y.pop(k, None)
+                    self.tree_['hosts'] = hs + self.merge_vc(hs, {scope}); self.tree_['vc'] = self.vc; self.tree_['t'] = time.time(); self.index()
+                self.topo_[1] and setattr(self.topo_[1], 'f', self)
+                cnt = {'edges': len(self.tree_['edges']), 'hosts': len(self.tree_['hosts']), 'vms': sum(y['kind'] == 'vm' for x in self.tree_['hosts'] for y in x['children']), 't1': len(self.raw['t1']) if self.raw else 0, 'segs': len(self.raw['seg']) if self.raw else 0, 'vs': len(self.raw['vs']) if self.raw else 0, 'vcs': len(self.vcs)}
+                over, _ = ff.check(cnt); self.tree_.update(cnt=cnt, over=ff.say(over)); self.save()
+        finally: self.reap(-1)
+        new = {i: (x['kind'], x['name']) for i, x in self.idx.items() if x['kind'] in ('edge', 'host', 'vm', 'sr', 'lb')}
+        return {'t': time.time(), 'scope': scope, 'sec': round(time.time() - t0, 1), 'cnt': cnt, 'over': ff.say(over), 'add': [new[i] for i in new if i not in old][:200] if old else [], 'del': [old[i] for i in old if i not in new][:200], 'nadd': sum(i not in old for i in new) if old else 0, 'ndel': sum(i not in new for i in old), 'api': STAT['api'] - c0['api'], 'ssh': STAT['ssh'] - c0['ssh'], 'vc': STAT['vc'] - c0['vc'], 'err': [v['name'] + ': ' + v['error'] for v in self.vc.values() if v.get('error')] + [x['name'] + ': ' + x['error'] for x in self.tree_['edges'] + self.tree_['hosts'] if x.get('error')]}
+
+    def index(self):
+        idx = {}
+        def walk(x):
+            idx[x['id']] = x
+            for y in x.get('children', []): walk(y)
+        for x in self.tree_['mgr'] + self.tree_['edges'] + self.tree_['hosts']: walk(x)
+        self.idx = idx
+
+    def build(self, full=True, step=lambda *a: None):
         t00 = time.time()
         ver = self.nsx.get('/api/v1/node')
         tn = self.nsx.all('/api/v1/transport-nodes')
@@ -337,22 +374,17 @@ class Fabric:
                 except Exception as e: base.update(id='host:' + n['id'], kind='host', nossh=str(e), via='vc'); return base
             except Exception as e:
                 base.update(id='x:' + n['id'], kind='edge' if d.get('resource_type') == 'EdgeNode' else 'host', error=str(e)); return base
-        nodes = [x for x in self.pool.map(one, tn) if x]; nodes += self.merge_vc([x for x in nodes if x['kind'] == 'host'])
+        nodes = [x for x in self.pool.map(one, tn) if x]; step('vCenter를 읽는 중입니다'); nodes += self.merge_vc([x for x in nodes if x['kind'] == 'host'], None if full else set())
         self.tree_ = {'version': ver.get('product_version'), 'manager': self.c['manager'], 'mgr': mgr, 'edges': [x for x in nodes if x['kind'] == 'edge'], 'hosts': [x for x in nodes if x['kind'] == 'host'], 't': time.time(), 'cost': round(time.time() - t00, 1), 'vc': self.vc}
-        idx = {}
-        def walk(x):
-            idx[x['id']] = x
-            for y in x.get('children', []): walk(y)
-        for x in mgr + nodes: walk(x)
-        self.idx = idx; self.save()
+        self.index()
         return self.tree_
 
-    def merge_vc(self, hosts):
+    def merge_vc(self, hosts, only=None):
         """vCenter 목록을 합친다. SSH로 읽은 VM에는 식별자를 붙이고, 없는 VM(꺼진 VM 포함)과 NSX에 준비되지 않은 호스트를 더한다."""
-        extra, self.vc, self.vcinv = [], {}, {}; byk = {}
+        extra, self.vc, was = [], {}, self.vcinv; self.vcinv, byk = {}, {}
         for x in hosts: byk[x['ip']] = byk[x['name'].lower()] = x
         for i, v in self.vcs.items():
-            try: inv = v.inventory()
+            try: inv = v.inventory() if only is None or i in only or i not in was else was[i]; v.ver = getattr(v, 'ver', None) or inv.get('ver', ''); v.build = getattr(v, 'build', None) or inv.get('build', '')
             except Exception as e: self.vc[i] = {'name': v.c['addr'], 'error': str(e)}; continue
             self.vcinv[i] = inv; self.vc[i] = dict(inv, name=v.c['addr'], ver=v.ver, build=v.build); by = {}
             for m in inv['vms']: by.setdefault(m['host'], []).append(m)
