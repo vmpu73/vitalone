@@ -10,11 +10,9 @@ def walk(t):
         while s: x = s.pop(); yield x; s += x.get('children', [])
 
 
-def lbcache(f):
-    """NSX가 모아 둔 LB 상태에서 Up이 아닌 가상 서버와 Pool 멤버만. 점검 한 번에 한 번만 읽는다."""
+def lbcache(f, names):
+    """NSX가 모아 둔 LB 상태에서 Up이 아닌 가상 서버와 Pool 멤버만. 점검하는 Edge의 LB만 읽는다."""
     with f.hlocks['lbc']:
-        c = getattr(f, 'lbc', (0, []))
-        if time.time() - c[0] < 120: return c[1]
         t, o = f.topo(), []; nv = {x['path']: x.get('display_name', '') for x in t.vs + t.pool}
         def one(l):
             try: j = f.nsx.get('/policy/api/v1%s/detailed-status?source=cached' % l['path'])
@@ -24,16 +22,18 @@ def lbcache(f):
                 q += [(v['status'], 'Virtual server', (l['display_name'], nv.get(v.get('virtual_server_path'), ''))) for v in r.get('virtual_servers', []) if v.get('status') not in ('UP', 'DISABLED')]
                 q += [(m.get('status'), 'Pool member', (l['display_name'], '%s %s:%s' % (nv.get(p.get('pool_path'), ''), m.get('ip_address'), m.get('port')))) for p in r.get('pools', []) for m in p.get('members', []) if m.get('status') not in ('UP', 'UNUSED', 'DISABLED')]
             return q
-        with cf.ThreadPoolExecutor(8) as p:
-            for q in p.map(one, t.lbs): o += q
-        f.lbc = (time.time(), o[:500]); return f.lbc[1]
+        with cf.ThreadPoolExecutor(4) as p:
+            for q in p.map(one, [l for l in t.lbs if l.get('display_name') in names][:200]): o += q
+        return o[:500]
 
 
 HPAR = 4      # Health Check가 동시에 접속하는 장비 수
 
 
-def health(f, ids=None):
+def health(f, ids, only=None):
     """대상마다 검사 항목, 현재 값, 기준, 판정을 남긴다. 검사 하나가 실패해도 나머지는 계속하고, 확인 못 한 것은 정상으로 치지 않는다."""
+    if ids is None: raise ValueError('Select the devices to check')
+    W = lambda k: only is None or k in only
     out, objs, tl, L = [], [], threading.local(), threading.Lock(); prog = f.hprog = {'n': 0, 'total': 0, 'now': []}
     def add(sev, cat, name, msg, tid='', view='', hint=''):
         z = {'sev': sev, 'cat': cat, 'name': name, 'msg': msg, 'id': tid, 'view': view, 'hint': hint}
@@ -51,6 +51,12 @@ def health(f, ids=None):
         rank = ['bad', 'warn', 'unk', 'info']; sv = min((z['sev'] for z in tl.cur), key=rank.index, default='ok')
         o['items'].append({'check': name, 'crit': crit, 'val': '' if val is None else str(val), 'sev': sv, 'msgs': [z['msg'] for z in tl.cur][:20], 'n': len(tl.cur), 'view': view}); tl.cur = None
     def skip(o, name, why): o['items'].append({'check': name, 'crit': '', 'val': '', 'sev': 'skip', 'msgs': [why], 'n': 0, 'view': ''})
+    def nm(k, x):
+        import numa
+        v = getattr(numa, k)(f, x)
+        for sv, m in v['find']: add(sv, 'NUMA', x['name'], m, x['id'], 'numa')
+        n = str(v['sections'][0]['rows'][0][0 if k == 'host' else 1])
+        return '%s NUMA node%s' % (n, '' if n == '1' else 's') if n.isdigit() else n
     def mgr():
         o = obj('NSX Manager', 'NSX Manager cluster'); box = {}
         def cl():
@@ -151,17 +157,20 @@ def health(f, ids=None):
                     mx.append((int(m.group(1)), m.group(2)))
                     if int(m.group(1)) >= 80: add('warn', 'Edge', x['name'], 'Disk %s %s%%' % (m.group(2), m.group(1)), x['id'], 'fs')
             return 'Highest %d%% (%s)' % max(mx) if mx else ''
-        item(o, 'Node and services', 'Up', st, 'cl')
+        if W('e.node'): item(o, 'Node and services', 'Up', st, 'cl')
         if 'j' in b: item(o, 'Peer Edge channels', 'All up', peers, 'cl')
-        item(o, 'BFD sessions', 'All up', bfd, 'bfd'); item(o, 'Datapath cores', 'Below 80%', core, 'perf')
+        if W('e.bfd'): item(o, 'BFD sessions', 'All up', bfd, 'bfd')
+        if W('e.core'): item(o, 'Datapath cores', 'Below 80%', core, 'perf')
         if 'd' in b: item(o, 'Physical port drops', 'No increase', drop, 'ports'); item(o, 'Half-open connections', 'Below 1,000 per interface', half)
-        item(o, 'Memory pools', 'Below 85%', pool, 'pool'); item(o, 'Disk', 'Below 80%', disk, 'fs')
+        if W('e.mem'): item(o, 'Memory pools', 'Below 85%', pool, 'pool')
+        if W('e.numa'): item(o, 'NUMA placement', 'Ports and cores on one node', lambda: nm('edge', x), 'numa')
+        if W('e.disk'): item(o, 'Disk', 'Below 80%', disk, 'fs')
         nlb = [r for r in x['children'] if r['kind'] == 'lb' and r['ha'] == 'Active']
         def lbmany():      # LB가 많으면 명령 하나로 전체 상태를 본다
             for m in re.finditer(r'Display-Name\s*:\s*(.*\S)\s*\n\s*Enabled\s*:\s*(\S+)\s*\n\s*LB-State\s*:\s*(\S+)', f.cli(ip, 'get load-balancers status', timeout=180)):
                 if m.group(2) == 'True' and m.group(3) != 'ready': add('bad', 'LB', m.group(1), 'LB status %s' % m.group(3), x['id'])
             names = {r['name'] for r in nlb}
-            for s_, what, n in lbcache(f):
+            for s_, what, n in lbcache(f, names):
                 if n[0] in names: add('bad', 'LB', n[0], '%s %s %s' % (what, n[1], s_), next((r['id'] for r in nlb if r['name'] == n[0]), ''), 'vs' if what == 'Virtual server' else 'hc')
             return '%d active load balancers' % len(nlb)
         def lbone(r):
@@ -178,8 +187,9 @@ def health(f, ids=None):
                 if z[3] not in ('Established', 'Estab'): add('bad', 'BGP', x['name'], '%s → %s %s' % (r['name'], z[1], z[3]), r['id'], 'bgp')
             return '%d of %d established' % (sum(z[3] in ('Established', 'Estab') for z in l), len(l))
         for r in x['children']:
-            if r['kind'] == 'sr' and r['ha'] == 'Active' and 'T0' in r.get('rtype', ''): item(o, 'BGP ' + r['name'], 'All established', lambda r=r: bgp(r))
-        if len(nlb) > 8: item(o, 'Load balancers', 'Ready, all members up', lbmany)
+            if W('e.bgp') and r['kind'] == 'sr' and r['ha'] == 'Active' and 'T0' in r.get('rtype', ''): item(o, 'BGP ' + r['name'], 'All established', lambda r=r: bgp(r))
+        if not W('e.lb'): pass
+        elif len(nlb) > 8: item(o, 'Load balancers', 'Ready, all members up', lbmany)
         else:
             for r in nlb: item(o, 'Load balancer ' + r['name'], 'All up', lambda r=r: lbone(r))
     def host(x):
@@ -188,18 +198,19 @@ def health(f, ids=None):
             if x.get('down'): add('bad', 'Hosts', x['name'], 'vCenter connection state %s' % x['down'], x['id'])
             if x.get('error'): raise RuntimeError(x['error'])
             return x.get('down') or ('Connected' if x.get('mo') else 'Managed through NSX only')
-        item(o, 'Connection', 'Connected', con)
+        if W('h.con') or x.get('error'): item(o, 'Connection', 'Connected', con)
         if x.get('error'): return
         def memvc():
             if x['mem'] >= 95: add('warn', 'Hosts', x['name'], 'Memory used %.0f%%' % x['mem'], x['id'])
             return 'Used %.0f%%' % x['mem']
-        if x.get('mem'): item(o, 'Memory (vCenter)', 'Below 95%', memvc)
+        if x.get('mem') and W('h.con'): item(o, 'Memory (vCenter)', 'Below 95%', memvc)
+        if not any(map(W, ('h.tep', 'h.nic', 'h.drop', 'h.mem', 'h.dfw', 'h.numa'))): return
         if x.get('lazy'):
             try: f.load_host(x)      # 고른 호스트만 접속한다
             except Exception as e: x['nossh'] = str(e)
         if x.get('nonsx') and x.get('nossh'): return
         if x.get('nossh'):
-            return skip(o, 'TEP, NIC, drops, DFW', 'ESX root login is required. ' + x['nossh'])
+            return skip(o, 'TEP, NIC, drops, DFW', x['nossh'])
         run = lambda c: f.ssh('host', x['ip']).run(c); b = {}
         def tep():
             r = V.hbfd(f, x)['rows']
@@ -207,7 +218,7 @@ def health(f, ids=None):
                 if z[2]['v'] != 'up': add('bad', 'TEP', x['name'], '%s → %s %s' % (z[0], z[1], z[2]['v']), x['id'], 'bfd')
             return '%d of %d tunnels up' % (sum(z[2]['v'] == 'up' for z in r), len(r))
         def nic():
-            c = [l.split() for l in run('esxcli network nic list').splitlines()[2:]]; c = [z for z in c if len(z) > 4]
+            c = [l.split() for l in run('localcli network nic list').splitlines()[2:]]; c = [z for z in c if len(z) > 4]
             for z in c:
                 if z[3] == 'Up' and z[4] != 'Up': add('bad', 'Hosts', x['name'], '%s link %s' % (z[0], z[4]), x['id'], 'nic')
             return '%d of %d links up' % (sum(z[4] == 'Up' for z in c), len(c))
@@ -240,15 +251,16 @@ def health(f, ids=None):
             if int(z.group(1)) > 0 and int(z.group(2)) / int(z.group(1)) > .8: add('bad', 'DFW', x['name'], 'DFW sessions %s / %s' % (z.group(2), z.group(1)), x['id'], 'vsip')
             return '%s of %s' % (z.group(2), z.group(1) if int(z.group(1)) > 0 else 'no limit')
         nsx = not x.get('nonsx')
-        if nsx: item(o, 'TEP tunnels', 'All up', tep, 'bfd')
-        item(o, 'Physical NIC links', 'Enabled NICs up', nic, 'nic'); item(o, 'Physical NIC drops and errors', 'No increase', lambda: drops(False), 'nic'); item(o, 'VM vNIC receive buffers', 'No increase', lambda: drops(True)); item(o, 'Free memory', '5% or more', mem)
-        if nsx: item(o, 'DFW sessions', 'Below 80% of the limit', dfw, 'vsip')
-    sel = lambda k: f.tree_[k] if ids is None else [x for x in f.tree_[k] if x['id'] in ids]
+        if nsx and W('h.tep'): item(o, 'TEP tunnels', 'All up', tep, 'bfd')
+        if W('h.nic'): item(o, 'Physical NIC links', 'Enabled NICs up', nic, 'nic')
+        if W('h.drop'): item(o, 'Physical NIC drops and errors', 'No increase', lambda: drops(False), 'nic'); item(o, 'VM vNIC receive buffers', 'No increase', lambda: drops(True))
+        if W('h.numa'): item(o, 'NUMA placement', 'VM memory 80% or more local', lambda: nm('host', x), 'numa')
+        if W('h.mem'): item(o, 'Free memory', '5% or more', mem)
+        if nsx and W('h.dfw'): item(o, 'DFW sessions', 'Below 80% of the limit', dfw, 'vsip')
+    sel = lambda k: [x for x in f.tree_[k] if x['id'] in ids]
     E, Hs = sel('edges'), sel('hosts')
-    for x in f.tree_['hosts']:
-        if x.get('down') and x not in Hs: add('bad', 'Hosts', x['name'], 'vCenter connection state %s' % x['down'], x['id'])
     stop = getattr(f, 'hstop', None) or threading.Event(); f.hstop = stop; stop.clear()
-    jobs = [('NSX Manager', mgr, ()), ('NSX alarms', alarms, ()), ('vCenter', vcs, ())] + [(e['name'], edge, (e,)) for e in E] + [(h['name'], host, (h,)) for h in Hs]
+    jobs = [z for k, z in (('n.mgr', ('NSX Manager', mgr, ())), ('n.alarm', ('NSX alarms', alarms, ())), ('n.vc', ('vCenter', vcs, ()))) if only and k in only] + [(e['name'], edge, (e,)) for e in E] + [(h['name'], host, (h,)) for h in Hs]
     prog['total'] = len(jobs)
     def go(n, fn, a):
         if a and stop.is_set(): skip(obj('Edge' if a[0]['kind'] == 'edge' else 'Host', n, a[0]['id']), 'All checks', 'Cancelled before this device was checked')
@@ -262,14 +274,23 @@ def health(f, ids=None):
         for z in [(pd if a else pa).submit(go, n, fn, a) for n, fn, a in jobs]: z.result()
     o = {'bad': 0, 'warn': 1, 'unk': 2, 'info': 3}; done = lambda k: sum(x['kind'] == k and any(i['sev'] != 'skip' or len(x['items']) > 1 for i in x['items']) for x in objs)
     ok = sorted('%s: %s %s' % (x['name'], i['check'], i['val']) for x in objs for i in x['items'] if i['sev'] == 'ok')
-    return {'t': time.time(), 'find': sorted(out, key=lambda z: (o[z['sev']], z['cat'])), 'objs': objs, 'ok': ok, 'edges': done('Edge'), 'hosts': done('Host'), 'ne': len(f.tree_['edges']), 'nh': len(f.tree_['hosts']), 'ids': None if ids is None else list(ids), 'par': HPAR, 'cancelled': stop.is_set(), 'mgr': len(f.tree_['mgr'])}
+    return {'t': time.time(), 'find': sorted(out, key=lambda z: (o[z['sev']], z['cat'])), 'objs': objs, 'ok': ok, 'edges': done('Edge'), 'hosts': done('Host'), 'ne': len(f.tree_['edges']), 'nh': len(f.tree_['hosts']), 'ids': list(ids), 'checks': sorted(only or []), 'par': HPAR, 'cancelled': stop.is_set(), 'mgr': len(f.tree_['mgr'])}
 
 
 def find_sessions(f, q):
     """모든 Active 게이트웨이 인터페이스와 모든 vNIC에서 한 번에 찾는다."""
     ip = str(ipa.ip_address(q['ip'])); port = str(int(q['port'])) if q.get('port') else ''; seen, jobs = set(), []
-    note = ''
-    gl = [x for x in walk(f.tree_) if x['kind'] == 'lif' and x.get('gfw') and x['ha'] == 'Active']; big = len(gl) > 80; gset = None
+    dev = set(q['ids'].split(',')) if q.get('ids') else None
+    if dev is None: raise ValueError('Add the Edges or hosts to search to Focus first')
+    note = ''; own = {}
+    for k in ('edges', 'hosts'):
+        for d in f.tree_[k]:
+            if d['id'] in dev:
+                if d.get('lazy'):
+                    try: f.load_host(d)
+                    except Exception as e: note = '%s: %s' % (d['name'], e)
+                for x in walk({'mgr': [], 'edges': [d], 'hosts': []}): own[x['id']] = 1
+    gl = [x for x in walk(f.tree_) if x['id'] in own and x['kind'] == 'lif' and x.get('gfw') and x['ha'] == 'Active']; big = len(gl) > 80; gset = None
     if big:      # 게이트웨이가 많으면 이 IP가 지나는 게이트웨이만 확인한다
         t = f.topo(); z = t.locate(ip); gws = {g for g in [z.get('gw'), z.get('nat_gw')] + [(t.lbp.get(v.get('lb_service_path')) or {}).get('connectivity_path') for v in z.get('vs', [])] + [p for p in [(t.t0[0]['path'] if len(t.t0) == 1 else '')]] if g}
         for m in t.pool:
@@ -279,12 +300,13 @@ def find_sessions(f, q):
     if f.lazy:      # 호스트가 많으면 이 IP를 쓰는 VM의 호스트만 읽는다
         t = f.topo(); r = t.locate(ip); note = (note + '. ' if note else '') + 'DFW was searched only on the vNICs of %s' % r['vm'] if r.get('vm') else 'No VM uses this IP, so only the gateway firewall was searched'
     for x in walk(f.tree_):
+        if x['id'] not in own: continue
         if f.lazy and x['kind'] == 'vnic' and x['id'] != r.get('vnic'): continue
         if big and x['kind'] == 'lif' and x['id'] not in gset: continue
         if x['kind'] == 'lif' and x.get('gfw') and x['ha'] == 'Active': jobs.append((x, 'GFW', '%s / %s / %s' % (x['edge_name'], x['router'], x['name'])))
         if x['kind'] == 'vnic' and x.get('filter'): jobs.append((x, 'DFW', '%s / %s.%s' % (x['host_name'], x['vm'], x['name'])))
     rows, errs = [], []
-    with cf.ThreadPoolExecutor(8) as p:
+    with cf.ThreadPoolExecutor(4) as p:
         for (x, t, n), r in [(j, p.submit(f.sessions, j[0])) for j in jobs]:
             try:
                 for s in r.result():
@@ -395,7 +417,7 @@ def diagnose(f, q):
             else: add('warn', who + ' DFW', 'No DFW filter (in the Exclusion List or not on an NSX segment)', x['id']); pt(x['id'], e)
         else:
             h = f.idx.get('host:' + (X.get('hostid') or '')) or {}
-            add('info' if h.get('nossh') else 'unk', who, 'ESX root login is required on host %s to check the vNIC and DFW' % h.get('name', '') if h.get('nossh') else 'The vNIC was not found on the host. Sync the inventory', h.get('id', '') if h.get('nossh') else '')
+            add('info' if h.get('nossh') else 'unk', who, 'The vNIC and DFW were not checked: ' + h['nossh'] if h.get('nossh') else 'The vNIC was not found on the host. Sync the inventory', h.get('id', '') if h.get('nossh') else '')
     def dfw(x, who):
                 try:
                     o = f.ssh('host', x['host']).run('vsipioctl getfilterstat -f %s' % x['filter']); a = [int(z) for z in re.search(r'v4 drop:\s*(\d+)\s+(\d+)', o).groups()]; time.sleep(2)
@@ -487,8 +509,9 @@ def inside(ip, net):
 def finish(f, t, hops, chk, pts, A, jobs, bg):
     for j in jobs: j.result()
     bg.shutdown()
+    own = {f.idx[i.split('#')[0]].get('edge') or f.idx[i.split('#')[0]].get('host') for i, _ in pts if i.split('#')[0] in f.idx}
     for e in f.tree_['edges'] + f.tree_['hosts']:
-        if e.get('error'): chk.append({'sev': 'unk', 'name': e['name'], 'msg': e['error'], 'id': '', 'view': ''})
+        if e.get('error') and e.get('ip') in own: chk.append({'sev': 'unk', 'name': e['name'], 'msg': e['error'], 'id': '', 'view': ''})
     mg = {}
     for i, e in pts:
         if e not in mg.setdefault(i, []): mg[i].append(e)
@@ -524,7 +547,7 @@ def tep_mtu(f, size, src=None, dst=None):
     if not ep: raise ValueError('ESX root login is required on a source host. Select Run again and log in when asked')
     if not jobs: raise ValueError('No TEP pairs to test for this selection')
     if len(jobs) > 400: raise ValueError('Too many combinations (%d)' % len(jobs))
-    with cf.ThreadPoolExecutor(8) as p: rows = list(p.map(one, jobs))
+    with cf.ThreadPoolExecutor(4) as p: rows = list(p.map(one, jobs))
     rows.sort(key=lambda r: r[6]['!'] == 'ok')
     return V.T(['Hosts', 'vmk', 'Source TEP', 'Peer', 'Destination TEP', 'vmk MTU', 'Result', 'Avg RTT (ms)', 'Error'], rows, (5, 7), 'ICMP data %d bytes + headers 28 bytes = %d bytes, DF set. The direction that starts at Edge TEPs is not tested' % (size, size + 28))
 

@@ -141,6 +141,29 @@ def stats(path, k, f, RR=None):
     raise ValueError('Unknown statistic')
 
 
+def counts(paths, lib, f=''):
+    """필터마다 걸리는 패킷 수. 파일을 한 번만 읽는다(장비 조회 없음)."""
+    flt(f); L = [q for _, l in lib for _, q, _ in l]; o = [0] * len(L)
+    for p in paths:
+        k = (p, os.path.getmtime(p), f)
+        if k not in CNT:
+            a = [0] * len(L)
+            for z in range(0, len(L), 45):
+                w = [('(%s) && (%s)' % (f, q)) if f else q for q in L[z:z + 45]]; t = run(['-r', p, '-q'] + [x for q in w for x in ('-z', 'io,stat,0,' + q)], 120)
+                c = [int(b) for b in re.findall(r'\|\s*[\d.]+\s*<>\s*\S+\s*\|\s*(\d+)\s*\|', t)]; h = re.search(r'Col\s+1:\s*(.{1,14})', t); hd = h.group(1).strip().rstrip('|').strip() if h else ''
+                if len(c) != len(w): raise ValueError('The counts could not be read')
+                # tshark는 판에 따라 등록한 반대 순서로 찍는다. 첫 표의 이름으로 방향을 정한다
+                if len(w) > 1 and not w[0].startswith(hd): c.reverse()
+                a[z:z + len(w)] = c
+            if len(CNT) > 20: CNT.pop(next(iter(CNT)))
+            CNT[k] = a
+        o = [x + y for x, y in zip(o, CNT[k])]
+    return {'n': o}
+
+
+CNT = {}
+
+
 def follow(path, proto, sid):
     if proto not in ('tcp', 'udp', 'http', 'tls'): raise ValueError('This protocol cannot be followed')
     t = run(['-r', path, '-q', '-z', 'follow,%s,raw,%d' % (proto, int(sid))], 90); a = re.search(r'Node 0: (\S+)', t); b = re.search(r'Node 1: (\S+)', t); o, n = [], 0

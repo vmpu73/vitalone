@@ -19,6 +19,8 @@ class Records:
         self.s, self.dir, self.lock, self.open, self.full = store, os.path.join(store.root, 'records'), threading.RLock(), {}, False; self.tomb = {}
         os.makedirs(self.dir, exist_ok=True)
         store.q('create table if not exists rec(id text primary key, kind text, obj text, name text, t0 real, t1 real, n integer, bytes integer, who text, note text)')
+        if 'exp' not in {x[1] for x in store.db.execute('pragma table_info(rec)')}: store.db.execute('alter table rec add column exp real default 0'); store.db.commit()
+        self.on = {}      # 사용자가 Record를 누른 대상만 저장한다
         for r in store.q('select * from rec'):      # 비정상 종료 때 덜 적힌 크기를 맞춘다
             p = self.path(r['id'])
             if not os.path.exists(p): store.q('delete from rec where id=?', r['id'])
@@ -32,10 +34,12 @@ class Records:
 
     def quota(self): return int(ff.L['recgb'] * (1 << 30))
 
-    def put(self, kind, obj, name, who, data, t=None, gap=120, since=None):
+    def put(self, kind, obj, name, who, data, t=None, gap=120, since=None, force=None):
         """같은 대상의 값이 이어지면 한 기록에 붙인다."""
-        if not (self.s.get('settings') or {}).get('record', 1): return None
-        t = t or time.time(); k = (kind, obj)
+        t = t or time.time(); k = (kind, obj); o = force or self.on.get(k)
+        if not o: return None
+        o['seen'] = time.time()
+        if time.time() > o.get('until', 9e12): self.on.pop(k, None); return None
         if self.tomb.get(k, 0) >= (since or t): return None      # 삭제하기 전에 읽기 시작한 값은 다시 적지 않는다
         with self.lock:
             if self.used() > self.quota(): self.full = True; return None
@@ -43,14 +47,23 @@ class Records:
             if not r or t - r['t1'] > gap or t - r['t0'] > 6 * 3600 or not os.path.exists(self.path(r['id'])):
                 if r: self.flush(r)
                 r = self.open[k] = {'id': secrets.token_hex(6), 't0': t, 't1': t, 'n': 0, 'buf': [], 'fl': time.time()}; open(self.path(r['id']), 'wb').close()
-                self.s.q('insert into rec values(?,?,?,?,?,?,?,?,?,?)', r['id'], kind, obj, name, t, t, 0, 0, who, '')
+                self.s.q('insert into rec(id,kind,obj,name,t0,t1,n,bytes,who,note,exp) values(?,?,?,?,?,?,?,?,?,?,?)', r['id'], kind, obj, name, t, t, 0, 0, o.get('who') or who, o.get('note', ''), time.time() + o['keep'])
             r['buf'].append(json.dumps([round(t, 2), data], ensure_ascii=False)); r['n'] += 1; r['t1'] = t
             if time.time() - r['fl'] > 10 or len(r['buf']) >= 30: self.flush(r)
             return r['id']
 
-    def one(self, kind, obj, name, who, data):
+    def start(self, L, who, keep, note):
+        for kind, obj in L: self.on[(kind, obj)] = {'who': who, 'keep': keep, 'note': note, 'until': time.time() + 4 * 3600, 'seen': time.time()}; self.open.pop((kind, obj), None)
+
+    def stop(self, L):
         with self.lock:
-            i = self.put(kind, obj, name, who, data, gap=-1); r = self.open.pop((kind, obj), None)
+            for k in L:
+                self.on.pop(k, None); r = self.open.pop(k, None)
+                if r: self.flush(r)
+
+    def one(self, kind, obj, name, who, data, keep, note):
+        with self.lock:
+            i = self.put(kind, obj, name, who, data, gap=-1, force={'keep': keep, 'note': note, 'who': who}); r = self.open.pop((kind, obj), None)
             if r: self.flush(r)
             return i
 
@@ -61,6 +74,8 @@ class Records:
 
     def sweep(self, all_=False, now=False):
         with self.lock:
+            for k, o in list(self.on.items()):      # 화면을 떠나 값이 끊긴 기록은 끝낸다
+                if time.time() - o['seen'] > 90: self.on.pop(k, None)
             for k, r in list(self.open.items()):
                 if r['buf'] and (all_ or now or time.time() - r['fl'] > 10): self.flush(r)
                 if all_ or time.time() - r['t1'] > 180: self.open.pop(k, None)
@@ -111,7 +126,7 @@ class Records:
 
     def prune(self, days):
         """보관 기간이 지난 기록을 지우고, 한도의 90%를 넘으면 오래된 것부터 80%까지 줄인다."""
-        old = [r['id'] for r in self.s.q('select id from rec where t1<?', time.time() - 86400 * days)]
+        old = [r['id'] for r in self.s.q('select id from rec where (exp>0 and exp<?) or (exp=0 and t1<?)', time.time(), time.time() - 86400 * days)]
         if old: self.delete(old)
         n = len(old)
         if self.used() > .9 * self.quota():

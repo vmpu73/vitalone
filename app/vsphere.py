@@ -107,6 +107,25 @@ class VC:
                 return out
             finally: self.call('DestroyView', ('ContainerView', v.text))
 
+    def objprops(self, typ, mos, paths):
+        """지정한 객체의 속성만 읽는다. 사라진 객체가 있으면 하나씩 다시 읽는다."""
+        with self.lock:
+            if not self.s: self.login()
+            def q(L):
+                o = {}
+                x = '<specSet><propSet><type>%s</type>%s</propSet>%s</specSet><options/>' % (typ, ''.join('<pathSet>%s</pathSet>' % p for p in paths), ''.join('<objectSet><obj type="%s">%s</obj></objectSet>' % (typ, escape(m)) for m in L))
+                for r in self.call('RetrievePropertiesEx', self.sc['propertyCollector'], x):
+                    for z in r.findall('objects'): o[z.findtext('obj')] = {p.findtext('name'): p.findtext('val') for p in z.findall('propSet')}
+                return o
+            try: return q(mos)
+            except RuntimeError as e:
+                if 'ManagedObjectNotFound' not in str(e) and 'already been deleted' not in str(e) and 'not found' not in str(e).lower(): raise
+                o = {}
+                for m in mos:
+                    try: o.update(q([m]))
+                    except RuntimeError: pass
+                return o
+
     def inventory(self):
         o = self.props({'HostSystem': ['name', 'parent', 'summary.runtime.connectionState', 'summary.runtime.powerState', 'summary.runtime.inMaintenanceMode', 'summary.hardware.numCpuCores', 'summary.hardware.cpuMhz', 'summary.hardware.memorySize', 'summary.quickStats.overallCpuUsage', 'summary.quickStats.overallMemoryUsage', 'summary.config.product.version', 'summary.config.product.build', 'config.network.vnic'],
                         'VirtualMachine': ['name', 'runtime.host', 'runtime.powerState', 'config.template', 'guest.ipAddress', 'summary.config.numCpu', 'summary.config.memorySizeMB', 'summary.quickStats.overallCpuUsage', 'summary.quickStats.guestMemoryUsage'],

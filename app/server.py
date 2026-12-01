@@ -6,7 +6,7 @@ from devices import Fabric, STAT
 from vsphere import VC, peer
 from capture import Captures
 from jobs import Jobs
-import diag, inspect_, pkt, tempfile, ff, copy
+import diag, inspect_, pkt, tempfile, ff, copy, watch, cmpstate
 from record import Records
 
 T0 = time.time()
@@ -234,7 +234,17 @@ async def rec_zip(r):
 
 @need('operator')
 async def rec_post(r):
-    b = await r.json()
+    b = await r.json(); u = r['u']['name']; keep = min(90 * 86400, max(3600, int(b.get('keep') or 86400))); note = str(b.get('note') or '')[:200]
+    if b.get('start'):
+        L = [(str(z['kind']), str(z['obj'])) for z in b['start'][:60]]; REC.start(L, u, keep, note); S.audit(u, 'record.start', n=len(L), keep_h=keep // 3600); return J({'ok': 1})
+    if b.get('stop'): await off(REC.stop, [(str(z['kind']), str(z['obj'])) for z in b['stop'][:60]]); S.audit(u, 'record.stop', n=len(b['stop'])); return J({'ok': 1})
+    if b.get('save'):
+        k = b['save']; z = LASTR.get((u, k))
+        if not z: raise ValueError('There is no result to save. Run it again')
+        await off(REC.one, k, k, z[0], u, z[1], keep, note); S.audit(u, 'record.save', kind=k, keep_h=keep // 3600); return J({'ok': 1})
+    if b.get('extend'):
+        for i in b['extend'][:500]: S.q('update rec set exp=? where id=?', time.time() + keep, str(i))
+        S.audit(u, 'record.keep', n=len(b['extend']), keep_h=keep // 3600); return J({'ok': 1})
     if b.get('wipe'):
         a, z = float(b['a']), float(b['b'])
         if not z > a: raise ValueError('Invalid time range')
@@ -292,11 +302,12 @@ async def health_cancel(r):
 @need('viewer')
 async def health(r):
     async with r.app['hlock']:
-        f = await ready(); q = r.query.get('ids'); ne, nh = len(f.tree_['edges']), sum(x.get('via') == 'ssh' for x in f.tree_['hosts'])
-        # 규모가 크면 범위를 고르지 않은 점검은 NSX와 vCenter API만 읽는다
-        ids = (set(q.split(',')) & set(f.idx) if q else set()) if q is not None or ne > 8 or nh > 16 else None
-        if ids and (sum(f.idx[i]['kind'] == 'edge' for i in ids) > 20 or sum(f.idx[i]['kind'] == 'host' for i in ids) > 40): raise ValueError('Select up to 20 Edges and 40 hosts per run')
-        d = await off(diag.health, f, ids); n = lambda s: sum(z['sev'] == s for z in d['find']); await off(REC.one, 'health', 'health', 'Health check: critical %d, warning %d' % (n('bad'), n('warn')), r['u']['name'], d); keep('health', d); return J(d)
+        # 대상을 고르지 않은 점검은 없다. 전체를 읽는 경로를 두지 않는다
+        f = await ready(); c = set(z for z in (r.query.get('c') or '').split(',') if z); ids = set(z for z in (r.query.get('ids') or '').split(',') if z) & set(f.idx); ids = {i for i in ids if f.idx[i]['kind'] in ('edge', 'host')}
+        if not c: raise ValueError('Select what to check')
+        if not ids and not c & {'n.mgr', 'n.alarm', 'n.vc'}: raise ValueError('Select the devices to check')
+        if sum(f.idx[i]['kind'] == 'edge' for i in ids) > 20 or sum(f.idx[i]['kind'] == 'host' for i in ids) > 40: raise ValueError('Select up to 20 Edges and 40 hosts per run')
+        d = await off(diag.health, f, ids, c); n = lambda s: sum(z['sev'] == s for z in d['find']); LASTR[(r['u']['name'], 'health')] = ('Health check: critical %d, warning %d' % (n('bad'), n('warn')), d); keep('health', d); return J(d)
 
 
 @need('viewer')
@@ -305,13 +316,13 @@ async def find(r): return J(await off(diag.find_sessions, await ready(), dict(r.
 
 @need('viewer')
 async def diagnose(r):
-    d = await off(diag.diagnose, await ready(), dict(r.query)); q = r.query; await off(REC.one, 'diag', 'diag', '%s → %s %s %s' % (q.get('src'), q.get('dst'), q.get('proto', 'tcp'), q.get('port', '')), r['u']['name'], d); return J(dict(d, at=fab().tree_.get('t')))
+    d = await off(diag.diagnose, await ready(), dict(r.query)); q = r.query; LASTR[(r['u']['name'], 'diag')] = ('%s → %s %s %s' % (q.get('src'), q.get('dst'), q.get('proto', 'tcp'), q.get('port', '')), d); return J(dict(d, at=fab().tree_.get('t')))
 
 
 @need('operator')
 async def tep(r):
     b = await r.json(); S.audit(r['u']['name'], 'test.tep', size=b.get('size')); f = await ready(); src, dst = b.get('src') or [], b.get('dst') or []
-    if len(f.tree_['edges']) + sum(not x.get('nonsx') for x in f.tree_['hosts']) > 16 and not (src and dst): raise ValueError('Select source hosts and destinations')
+    if not (src and dst): raise ValueError('Select source hosts and destinations')
     if len(src) > 10 or len(dst) > 30: raise ValueError('Select up to 10 source hosts and 30 destinations')
     return J(await off(diag.tep_mtu, f, b.get('size', 1572), src, dst))
 
@@ -334,7 +345,7 @@ async def snapshot(r):
                 for k, t, fn in inspect_.VIEWS.get(x['kind'], []):
                     try: o = fn(f, x)
                     except Exception as e: o = {'raw': 'Query failed: %s' % e}
-                    tx = o.get('raw') or '\n'.join('\t'.join(str(c.get('v') if isinstance(c, dict) else c) for c in w) for w in [o['cols']] + o['rows'])
+                    tx = o.get('raw') or ('\n\n'.join('[%s]\n%s\n%s' % (q['title'], '\n'.join('\t'.join(str(c.get('v') if isinstance(c, dict) else c) for c in w) for w in [q['cols']] + q['rows']), q['note']) for q in o['sections']) if 'sections' in o else '') or '\n'.join('\t'.join(str(c.get('v') if isinstance(c, dict) else c) for c in w) for w in [o['cols']] + o['rows'])
                     z.writestr('%s-%s/%s.txt' % (x['kind'], ''.join(c if c.isalnum() or c in '.-' else '_' for c in x['name']), k), t + '\n' + o.get('note', '') + '\n\n' + tx)
         return b.getvalue()
     return web.Response(body=await off(mk), headers={'Content-Disposition': 'attachment; filename="snapshot-%s.zip"' % time.strftime('%Y%m%d-%H%M%S'), 'Content-Type': 'application/zip'})
@@ -369,7 +380,7 @@ async def topper(i):
         for w in list(LIVE.get(i, ())):
             try: await asyncio.wait_for(w.send_json(msg), 3)
             except Exception: LIVE.get(i, set()).discard(w)
-    LIVE.pop(i, None); f = FAB; t = f and f.tops.pop(i[4:], None)
+    LIVE.pop(i, None); await off(REC.stop, [('top', i[4:])]); f = FAB; t = f and f.tops.pop(i[4:], None)
     if t: t.stop = True
 
 
@@ -418,7 +429,7 @@ async def poller(i):
             e.clear()
             try: await asyncio.wait_for(e.wait(), left)
             except asyncio.TimeoutError: break
-    LIVE.pop(i, None); WAKE.pop(i, None)
+    LIVE.pop(i, None); WAKE.pop(i, None); await off(REC.stop, [('live', i)])
 
 
 @need('viewer')
@@ -640,6 +651,7 @@ async def pk(r):
     w, q = r.match_info['w'], dict(r.query); p, names = await off(pkfile, r)
     if w == 'list': return J(await off(pkt.lst, p, q))
     if w == 'stats': return J(await off(pkt.mstats, p, names, q['k'], q.get('f', '')) if names else await off(pkt.stats, p, q['k'], q.get('f', '')))
+    if w == 'counts': return J(await off(pkt.counts, [x for _, x in p] if names else [p], json.load(open(os.path.join(STATIC, 'pkfilters.json'))), q.get('f', '')))
     if w == 'check':
         try: await off(pkt.check, p[0][1] if names else p, q.get('f', '')); return J({'ok': True})
         except (ValueError, RuntimeError) as e: return J({'ok': False, 'error': str(e)})
@@ -884,10 +896,10 @@ async def st_new(r):
         o = {}
         for y in [x] + [c for c in x.get('children', []) if c['kind'] in ('sr', 'lb')]:
             for k, t, fn in inspect_.VIEWS.get(y['kind'], []):
-                if k in SKIP or y['kind'] == 'sr' and k == 'bgp' and y.get('rtype') != 'T0' or x['kind'] == 'host' and x.get('via') != 'ssh': continue
+                if not cmpstate.wanted(y['kind'], k) or y['kind'] == 'sr' and k == 'bgp' and y.get('rtype') != 'T0' or x['kind'] == 'host' and x.get('via') != 'ssh': continue
                 try: d = fn(f, y)
                 except Exception as e: d = {'cols': ['Error'], 'rows': [[str(e)]]}
-                o['%s › %s%s' % (x['name'], '' if y is x else y['name'] + ' › ', t)] = d['raw'].splitlines() if 'raw' in d else [' | '.join(str(c.get('v') if isinstance(c, dict) else c) for c in (w[:3] if k == 'hc' else w)) for w in d['rows']]
+                o['%s › %s%s' % (x['name'], '' if y is x else y['name'] + ' › ', t)] = {'kind': y['kind'], 'k': k, 'raw': d['raw'].splitlines()} if 'raw' in d else {'kind': y['kind'], 'k': k, 'cols': d['cols'], 'rows': [[c.get('v') if isinstance(c, dict) else c for c in w] for w in d['rows']]}
         return o
     def go():
         a = {}
@@ -902,26 +914,15 @@ async def st_new(r):
 
 @need('viewer')
 async def st_get(r):
-    d = await off(lambda: json.load(open(spath(r.match_info['id'])))); return J({'name': d['name'], 't': d['t'], 'devs': d.get('devs', []), 'items': [[k, v[:300]] for k, v in sorted(d['data'].items())]})
+    d = await off(lambda: json.load(open(spath(r.match_info['id'])))); return J({'name': d['name'], 't': d['t'], 'devs': d.get('devs', []), 'items': [[k, (v[:300] if isinstance(v, list) else v['raw'][:300] if 'raw' in v else [' | '.join(map(str, v['cols']))] + [' | '.join(map(str, w)) for w in v['rows'][:300]])] for k, v in sorted(d['data'].items())]})
 
 
 @need('viewer')
 async def st_diff(r):
-    import difflib
     def go():
         a, b = (json.load(open(spath(r.query[k]))) for k in ('a', 'b'))
         if a['t'] > b['t']: a, b = b, a
-        # 시각, 경과 시간, 누적 카운터는 늘 달라지므로 비교에서 뺀다
-        norm = lambda l: re.sub(r'\b\d{1,2}:\d{2}:\d{2}(\.\d+)?\b|\b\d+(d|h|m|s)\d*(h|m|s)?\b|\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b.*UTC.*|\b\d{5,}\b', '·', l).strip(); o, same = [], 0
-        for k in sorted(set(a['data']) | set(b['data'])):
-            x, y = a['data'].get(k), b['data'].get(k)
-            if x is None or y is None: o.append({'k': k, 'add': len(y or []), 'del': len(x or []), 'd': [['+', l] for l in (y or [])[:200]] or [['-', l] for l in x[:200]], 'only': 'b' if x is None else 'a'}); continue
-            nx, ny = [norm(l) for l in x], [norm(l) for l in y]; d = []
-            if sorted(nx) == sorted(ny): same += 1; continue
-            for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, nx, ny, False).get_opcodes():
-                if tag != 'equal': d += [['-', l] for l in x[i1:i2]] + [['+', l] for l in y[j1:j2]]
-            o.append({'k': k, 'add': sum(q[0] == '+' for q in d), 'del': sum(q[0] == '-' for q in d), 'd': d[:400]})
-        return {'a': {k: a[k] for k in ('name', 't')}, 'b': {k: b[k] for k in ('name', 't')}, 'diff': o, 'same': same}
+        return dict(cmpstate.diff(a['data'], b['data'], a['t'], b['t']), a={k: a[k] for k in ('name', 't')}, b={k: b[k] for k in ('name', 't')})
     try: return J(await off(go))
     except FileNotFoundError: raise ValueError('Recording not found')
 
@@ -998,7 +999,7 @@ async def reaper(app):
     while True:
         await asyncio.sleep(5); n += 1
         try:
-            if n % 720 == 1: await off(prune_all)      # 한 시간마다 보관 기준을 넘은 데이터를 지운다
+            if n % 60 == 1: await off(prune_all)      # 5분마다 보관 기한이 지난 데이터를 지운다
             await off(REC.sweep)
             if FAB and not SY['run']: await off(FAB.reap, sett()['idle_s'])
         except Exception: pass
@@ -1036,9 +1037,35 @@ async def edgecli(r):
 
 
 @need('viewer')
-async def overview(r): d = await off((await ready()).overview); keep('overview', d); return J(d)
+async def watch_post(r):
+    """고른 객체의 현재 값만 읽는다. 전체를 읽는 경로는 없다."""
+    b = await r.json(); return J(await off(watch.read, await ready(), [str(i) for i in b.get('ids') or []]))
 
 
+@need('viewer')
+async def logical(r): return J(await off(watch.logical, await ready()))
+
+
+FOCUS_SETS, FOCUS_MAX = 20, watch.MAX
+
+
+@need('viewer')
+async def focus_get(r): return J(dict(S.get('focus:' + r['u']['name']) or {'sets': [{'name': 'Default', 'o': []}], 'cur': 0}, max=FOCUS_MAX))
+
+
+@need('viewer')
+async def focus_put(r):
+    b = await r.json(); L = b.get('sets') or []
+    if not 1 <= len(L) <= FOCUS_SETS: raise ValueError('Up to %d focus lists can be kept' % FOCUS_SETS)
+    o = []
+    for s in L:
+        x = {z['id']: {'id': str(z['id'])[:300], 'n': str(z.get('n', ''))[:200], 'k': str(z.get('k', ''))[:12]} for z in s.get('o', [])}
+        if len(x) > FOCUS_MAX: raise ValueError('A focus list can hold up to %d objects' % FOCUS_MAX)
+        o.append({'name': str(s.get('name') or 'Default')[:60], 'o': list(x.values())})
+    d = {'sets': o, 'cur': min(max(0, int(b.get('cur') or 0)), len(o) - 1)}; S.put('focus:' + r['u']['name'], d); return J({'ok': 1})
+
+
+LASTR = {}      # 사용자별 마지막 점검, 진단 결과(저장을 누르면 기록으로 남긴다)
 LASTF = lambda: os.path.join(S.root, 'last.json')
 LAST = {}
 
@@ -1213,7 +1240,7 @@ def app():
     g('/api/cap/{cid}/compare', cap_compare); g('/api/cap/{cid}/zip', cap_zip); g('/api/cap/{cid}/{n:\\d+}/packets', cap_packets); g('/api/cap/{cid}/{n:\\d+}.pcap', cap_file)
     g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); g('/api/health/progress', health_prog); p('/api/health', health_cancel); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/snapshot', snapshot)
     g('/api/cap/{cid}/{n:\\d+}/tcp', cap_tcp); g('/api/hostkeys', hostkeys); p('/api/hostkeys', hostkeys); p('/api/password', password)
-    g('/api/data', data_get); p('/api/data', data_post); g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/state/{id:[0-9a-f]{8}}', st_get); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); g('/api/overview', overview); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
+    g('/api/data', data_get); p('/api/data', data_post); g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/state/{id:[0-9a-f]{8}}', st_get); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); p('/api/watch', watch_post); g('/api/logical', logical); g('/api/focus', focus_get); p('/api/focus', focus_put); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
 
 
 if __name__ == '__main__':

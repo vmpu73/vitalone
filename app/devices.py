@@ -185,9 +185,14 @@ class Fabric:
                     if len(w) == 3 and w[1] == ip and w[0] == {'edge2': 'edge'}.get(kind, kind): p = w[2]
                 m = self.mem.get((kind.replace('edge2', 'edge'), ip)) or self.mem.get((kind.replace('edge2', 'edge'), '*'))
                 if m and m[2] > time.time(): u, p = m[0], m[1]
-                if not p: raise RuntimeError('%s login required' % {'edge': 'Edge CLI', 'edge2': 'Edge CLI', 'edgeroot': 'Edge root', 'host': 'ESX root'}[kind])
+                if not p: raise RuntimeError('%s login required (%s)' % ({'edge': 'Edge CLI', 'edge2': 'Edge CLI', 'edgeroot': 'Edge root', 'host': 'ESX root'}[kind], ip))
                 self.conns[(kind, ip)] = SSH(self.store, ip, u, p)
             return self.conns[(kind, ip)]
+
+    def can(self, kind, ip):
+        """이 장비에 로그인할 암호가 있는가: 저장한 것, 장비별 암호, 화면에서 로그인한 것(8시간)"""
+        m = self.mem.get((kind, ip)) or self.mem.get((kind, '*'))
+        return bool(m and m[2] > time.time() or self.c.get({'edgeroot': 'edge_root_pw', 'host': 'host_pw'}[kind]) or any(l.split(None, 2)[:2] == [kind, ip] for l in (self.c.get('overrides') or '').splitlines()))
 
     def esx(self, ip):
         m = self.mem.get(('host', ip)); p = m[1] if m and m[2] > time.time() else next((w[2] for w in (l.split(None, 2) for l in (self.c.get('overrides') or '').splitlines()) if len(w) == 3 and w[:2] == ['host', ip]), self.c.get('host_pw', ''))
@@ -378,7 +383,7 @@ class Fabric:
                     base['cluster'] = self.ecl.get(n['id'], ''); base['via'], base['why'] = self.route(ip, n['id']); return self._edge(base)
                 if d.get('resource_type') != 'HostNode': return None
                 try:
-                    if not self.c.get('host_pw') and not any(l.split(None, 2)[:2] == ['host', ip] for l in (self.c.get('overrides') or '').splitlines()): raise RuntimeError('No ESX account is registered')
+                    if not self.can('host', ip): raise RuntimeError('ESX root login required (%s)' % ip)
                     if self.lazy: base.update(id='host:' + n['id'], kind='host', lazy=True, via='vc'); return base
                     h = self._host(dict(base, children=[])); h['via'] = 'ssh'; return h
                 except Exception as e: base.update(id='host:' + n['id'], kind='host', nossh=str(e), via='vc'); return base
@@ -428,24 +433,6 @@ class Fabric:
         if x['kind'] == 'vm': r['CPU Ready/vCPU %'] = g('cpu.ready.summation') / 200 / n
         return r
 
-    def overview(self):
-        """대시보드용 — 가벼운 값만. vCenter 실시간 최근 5분과 상위 VM."""
-        if time.time() - self.ovc[0] < 15: return self.ovc[1]
-        bymo = {(z.get('vc'), z.get('mo')): z for z in list(self.idx.values()) if z.get('mo')}
-        o = {'hosts': [], 'top': [], 'series': {}, 'vc': {k: {a: v.get(a) for a in ('name', 'ver', 'build', 'error', 'ds')} for k, v in self.vc.items()}}
-        for i, inv in self.vcinv.items():
-            v = self.vcs[i]; on = [m for m in inv['vms'] if m['on']]; hm = [h['mo'] for h in inv['hosts'] if h['state'] == 'connected']
-            hp = v.perf('HostSystem', hm, ('cpu.usage.average', 'mem.usage.average', 'net.received.average', 'net.transmitted.average'), 15); vp = v.perf('VirtualMachine', [m['mo'] for m in on], ('cpu.usage.average', 'cpu.ready.summation', 'net.received.average', 'net.transmitted.average'), 1)
-            for h in inv['hosts']:
-                p = hp.get(h['mo'], {}); x = bymo.get((i, h['mo']), {}); L = lambda k, s: [round(z * s, 2) for z in p.get(k, [])]
-                o['hosts'].append({'id': x.get('id', ''), 'name': h['name'], 'cluster': h['cluster'], 'state': h['state'], 'mm': h['mm'], 'cpu': L('cpu.usage.average', .01), 'mem': L('mem.usage.average', .01), 'rx': L('net.received.average', .008), 'tx': L('net.transmitted.average', .008), 'nsx': not x.get('nonsx'), 'via': x.get('via', ''), 'vms': sum(m['host'] == h['mo'] and m['on'] for m in inv['vms']), 'cores': h['cores'], 'ram': h['ram']})
-            for m in on:
-                p = vp.get(m['mo'], {}); g = lambda k: (p.get(k) or [0])[-1]
-                x = bymo.get((i, m['mo']), {})
-                o['top'].append({'id': x.get('id', ''), 'name': m['name'], 'cpu': round(g('cpu.usage.average') / 100, 1), 'rdy': round(g('cpu.ready.summation') / 200 / max(1, m['vcpu']), 2), 'net': round((g('net.received.average') + g('net.transmitted.average')) * .008, 2)})
-        o['nvm'] = len(o['top']); T = o['top']; o['top'] = list({x['name'] + x['id']: x for k in ('cpu', 'rdy', 'net') for x in sorted(T, key=lambda z: -z[k])[:20]}.values()); self.ovc = (time.time(), o)
-        return o
-
     def edgeload(self, ids):
         """NSX가 갖고 있는 Edge 상태(약 1분 간격). Edge에 접속하지 않는다."""
         def one(i):
@@ -456,7 +443,7 @@ class Fabric:
                 r = lambda k: None if c.get(k) is None else round(float(c[k]), 1)
                 return {'id': i, 'status': j.get('status', ''), 'dp': r('avg_cpu_core_usage_dpdk'), 'dpx': r('highest_cpu_core_usage_dpdk'), 'sv': r('avg_cpu_core_usage_non_dpdk'), 'svx': r('highest_cpu_core_usage_non_dpdk'), 'ndp': s.get('dpdk_cpu_cores'), 'nsv': s.get('non_dpdk_cpu_cores'), 'mem': round(100 * s['mem_used'] / s['mem_total'], 1) if s.get('mem_total') else None, 'tup': t.get('up_count'), 'tdn': t.get('down_count'), 'mgmt': j.get('mgmt_connection_status', '')}
             except Exception as e: return {'id': i, 'err': str(e)}
-        with cf.ThreadPoolExecutor(6) as p: return {'t': time.time(), 'rows': [z for z in p.map(one, ids[:200]) if z]}
+        with cf.ThreadPoolExecutor(4) as p: return {'t': time.time(), 'rows': [z for z in p.map(one, ids[:100]) if z]}
 
     def _edge(self, b):
         ip = b['ip']; b.update(id='edge:' + b['node'], kind='edge')
@@ -523,7 +510,7 @@ class Fabric:
             pc = self.perf.get(x['ip'], (0, '')); live = lambda c: self.cli2(x['ip'], c)
             # 코어 값은 앞 조회부터 지금까지의 평균(조회 명령이 도는 1초만 재면 그 명령의 부하가 100%로 보인다)
             P, mem, old = None, {}, self.stat.get(x['ip'])
-            if self.c.get('edge_root_pw'):
+            if self.can('edgeroot', x['ip']):
                 try:
                     fresh = old and 1 < time.time() - old[0] < 60
                     o = self.ssh('edgeroot', x['ip']).run(('' if fresh else 'grep "^cpu[0-9]" /proc/stat; sleep 1; echo @; ') + 'grep "^cpu[0-9]" /proc/stat; grep -E "^Mem(Total|Available)" /proc/meminfo')
@@ -551,6 +538,16 @@ class Fabric:
                 n = i.get('parent-name', '')         # 연결 수는 라우터 단위 값이 인터페이스마다 반복된다
                 g['GFW connections %s' % n] = max(g.get('GFW connections %s' % n, 0), num(i.get('connection-count')))
                 g['GFW half-open %s' % n] = max(g.get('GFW half-open %s' % n, 0), num(i.get('TCP Half Opened Active/Max')))
+        elif k == 'host':      # vCenter가 없을 때. hostd를 거치지 않는 커널 통계만 읽어 호스트에 로그인 기록이 남지 않는다
+            if x.get('nossh'): raise RuntimeError(x['nossh'])
+            nic = [n['name'] for n in x['children'] if n['kind'] == 'vmnic']
+            o = self.ssh('host', x['ip']).run("for p in $(vsish -e ls /sched/pcpus/); do vsish -e cat /sched/pcpus/${p}stats | grep -E '^ *(idle-time|elapsed-time)'; done; vsish -e cat /memory/comprehensive; " + '; '.join('echo @%s; vsish -e cat /net/pNics/%s/stats' % (n, n) for n in nic))
+            h, _, ns = o.partition('@'); s = lambda k: sum(map(int, re.findall(k + r':(\d+)', h))); el, idl = s('elapsed-time'), s('idle-time'); old = self.stat.get(('h', x['ip']))
+            if old and el > old[0]: g['CPU used %'] = round(max(0, 100 * (1 - (idl - old[1]) / (el - old[0]))), 1)
+            self.stat[('h', x['ip'])] = (el, idl); t, fr = re.search(r'Physical memory estimate:(\d+)', h), re.search(r'Free:(\d+)', h)
+            if t and fr: g['Memory used %'] = round(100 - 100 * int(fr.group(1)) / int(t.group(1)), 1)
+            f = lambda n: sum(map(int, re.findall(n + r':(\d+)', ns)))
+            c = {'rx_bytes': f('Rx Bytes'), 'tx_bytes': f('Tx Bytes'), 'rx_packets': f('Rx Packets'), 'tx_packets': f('Tx Packets'), 'd:Rx drops': f('Rx Dropped') + f('Rx Missed Errors'), 'd:Tx drops': f('Tx Dropped')}
         elif k == 'pport':
             p = js(self.cli(x['edge'], 'get physical-port %s stats verbose | json' % x['lif']))
             for q in p.get('queues', []):
