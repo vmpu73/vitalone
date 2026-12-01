@@ -109,6 +109,17 @@ class Records:
             self.full = self.used() > self.quota()
         return gone, cut
 
+    def prune(self, days):
+        """보관 기간이 지난 기록을 지우고, 한도의 90%를 넘으면 오래된 것부터 80%까지 줄인다."""
+        old = [r['id'] for r in self.s.q('select id from rec where t1<?', time.time() - 86400 * days)]
+        if old: self.delete(old)
+        n = len(old)
+        if self.used() > .9 * self.quota():
+            for r in self.s.q('select id,bytes from rec order by t1'):
+                if self.used() <= .8 * self.quota(): break
+                if not any(o['id'] == r['id'] for o in self.open.values()): self.delete([r['id']]); n += 1
+        self.full = self.used() > self.quota(); return n
+
     def delete(self, ids):
         with self.lock:
             for i in ids:

@@ -1,4 +1,4 @@
-import asyncio, calendar, datetime, io, ipaddress, json, os, re, secrets, ssl, subprocess, sys, time, zipfile
+import asyncio, calendar, datetime, io, ipaddress, json, os, re, secrets, shutil, ssl, subprocess, sys, time, zipfile
 from aiohttp import web, WSMsgType
 sys.path.insert(0, os.path.dirname(__file__))
 from store import Store, ROLES
@@ -12,6 +12,8 @@ from record import Records
 T0 = time.time()
 ROOT = os.environ.get('NT_DATA', os.path.join(os.path.dirname(__file__), '..', 'data'))
 STATIC = os.path.join(os.path.dirname(__file__), '..', 'static')
+try: BUILD = time.strftime('%Y%m%d-%H%M', time.localtime(max(os.path.getmtime(os.path.join(STATIC, x)) for x in ('app.js', 'app.css', 'ko.js'))))
+except OSError: BUILD = ''
 try: VER = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'VERSION')).read().strip()
 except OSError: VER = '?'
 S = Store(os.path.abspath(ROOT)); FAB = None
@@ -58,7 +60,7 @@ async def guard(request, handler):
     except (ValueError, KeyError, TypeError) as e: resp = J({'error': str(e) or 'Invalid request'}, 400)
     except Exception as e: resp = J({'error': str(e) or type(e).__name__}, 502)
     if not resp.prepared:
-        resp.headers.update({'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'"})
+        resp.headers.update({'X-Build': BUILD, 'X-Frame-Options': 'DENY', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'"})
     return resp
 
 
@@ -74,7 +76,7 @@ async def logout(r):
 
 
 @need('viewer')
-async def me(r): return J({'name': r['u']['name'], 'role': r['u']['role'], 'ready': bool(FAB), 'must': bool(r['u'].get('must')), 'version': VER})
+async def me(r): return J({'name': r['u']['name'], 'role': r['u']['role'], 'ready': bool(FAB), 'must': bool(r['u'].get('must')), 'version': VER, 'build': BUILD})
 
 
 def fab():
@@ -423,7 +425,18 @@ async def cap_start(r):
 
 
 @need('viewer')
-async def cap_list(r): return J([dict(json.loads(x['doc']), state=x['state']) for x in S.q('select doc,state from cap order by t desc limit 50')])
+async def cap_list(r):
+    st = S.get('settings') or {}
+    def rows(): return [dict(json.loads(x['doc']), state=x['state'], size=C.size(x['id'])) for x in S.q('select id,doc,state from cap order by t desc limit 1000')]
+    l = await off(rows); u = shutil.disk_usage(C.dir)
+    if r.query.get('v') != '2': return J(l[:50])
+    return J({'rows': l, 'keep': st.get('keep', SDEF['keep']), 'days': st.get('keep_days', SDEF['keep_days']), 'free': u.free, 'max': 8 << 30})
+
+
+@need('operator')
+async def cap_delete(r):
+    b = await r.json(); ids = [x['id'] for x in S.q('select id from cap')] if b.get('all') else [str(i) for i in (b.get('ids') or [])][:1000]
+    return J({'deleted': await off(C.delete, ids, r['u']['name'])})
 
 
 def cap(r):
@@ -631,8 +644,8 @@ async def pk_up(r):
 
 
 LOGMAX, LIVEMAX = 3600, 4 * 3600      # 장비에서 도는 것의 상한(초)
-SDEF = {'banner': '', 'session_h': 8, 'pw_min': 10, 'lock_n': 5, 'lock_min': 5, 'keep': 200, 'cap_secs': 15, 'cap_snap': 256, 'record': 1, 'idle_s': 60, 'live_min': 10}
-SLIM = {'session_h': (1, 24), 'pw_min': (10, 64), 'lock_n': (3, 10), 'lock_min': (1, 60), 'keep': (10, 1000), 'cap_secs': (1, 300), 'record': (0, 1), 'idle_s': (15, 600), 'live_min': (1, 120)}
+SDEF = {'banner': '', 'session_h': 8, 'pw_min': 10, 'lock_n': 5, 'lock_min': 5, 'keep': 200, 'keep_days': 30, 'rec_days': 30, 'audit_days': 365, 'cap_secs': 15, 'cap_snap': 256, 'record': 1, 'idle_s': 60, 'live_min': 10}
+SLIM = {'session_h': (1, 24), 'pw_min': (10, 64), 'lock_n': (3, 10), 'lock_min': (1, 60), 'keep': (10, 1000), 'keep_days': (1, 365), 'rec_days': (1, 365), 'audit_days': (30, 1095), 'cap_secs': (1, 300), 'record': (0, 1), 'idle_s': (15, 600), 'live_min': (1, 120)}
 
 
 def sett(): return dict(SDEF, **(S.get('settings') or {}))
@@ -830,7 +843,7 @@ def spath(i):
 async def st_list(r):
     o = []
     for n in os.listdir(SDIR):
-        try: d = json.load(open(os.path.join(SDIR, n))); o.append({k: d[k] for k in ('id', 'name', 't', 'who', 'n')})
+        try: d = json.load(open(os.path.join(SDIR, n))); o.append(dict({k: d[k] for k in ('id', 'name', 't', 'who', 'n')}, devs=d.get('devs', [])))
         except (ValueError, KeyError): pass
     return J(sorted(o, key=lambda z: -z['t']))
 
@@ -854,10 +867,15 @@ async def st_new(r):
     def go():
         a = {}
         for o in f.pool.map(one, xs): a.update(o)
-        i = secrets.token_hex(4); d = {'id': i, 'name': str(b.get('name') or '')[:80] or time.strftime('%m-%d %H:%M'), 't': time.time(), 'who': u, 'n': len(a), 'data': a}
+        i = secrets.token_hex(4); d = {'id': i, 'name': str(b.get('name') or '')[:80] or time.strftime('%m-%d %H:%M'), 't': time.time(), 'who': u, 'n': len(a), 'devs': [x['name'] for x in xs], 'data': a}
         with open(spath(i), 'w') as h: json.dump(d, h, ensure_ascii=False)
         return i
     i = await off(go); S.audit(u, 'state.save', name=b.get('name', ''), targets=[x['name'] for x in xs]); return J({'id': i})
+
+
+@need('viewer')
+async def st_get(r):
+    d = await off(lambda: json.load(open(spath(r.match_info['id'])))); return J({'name': d['name'], 't': d['t'], 'devs': d.get('devs', []), 'items': [[k, v[:300]] for k, v in sorted(d['data'].items())]})
 
 
 @need('viewer')
@@ -905,10 +923,55 @@ async def policy(r):
 async def conn(r): return J(dict(STAT, open=FAB.opened() if FAB else 0, live=len(LIVE), cap=len(C.run), sync=SY['run'], rec=len(REC.open), full=REC.full, t=(FAB.tree_ or {}).get('t') if FAB else None))
 
 
+def prune_all():
+    st = sett(); n = {'captures': C.prune(), 'recordings': REC.prune(st['rec_days'])}
+    t = time.time() - 86400 * st['audit_days']; n['audit'] = S.q('select count(*) n from audit where t<?', t)[0]['n']; n['audit'] and S.q('delete from audit where t<?', t)
+    if any(n.values()): S.audit('system', 'data.prune', **n)
+    return n
+
+
+def dsize(p): return sum(os.path.getsize(os.path.join(a, f)) for a, _, fs in os.walk(p) for f in fs if os.path.exists(os.path.join(a, f)))
+
+
+@need('admin')
+async def data_get(r):
+    def go():
+        st = sett(); u = shutil.disk_usage(S.root); q = lambda s: S.q(s)[0]
+        c, e, a = q('select count(*) n, min(t) o from cap'), q('select count(*) n, min(t0) o, coalesce(sum(bytes),0) b from rec'), q('select count(*) n, min(t) o from audit')
+        sf = [os.path.join(SDIR, x) for x in os.listdir(SDIR) if x.endswith('.json')]
+        return {'free': u.free, 'total': u.total, 'rows': [
+            {'k': 'cap', 'n': c['n'], 'bytes': dsize(C.dir), 'old': c['o'], 'days': st['keep_days'], 'max': st['keep'], 'cap': 8 << 30},
+            {'k': 'rec', 'n': e['n'], 'bytes': e['b'], 'old': e['o'], 'days': st['rec_days'], 'cap': REC.quota()},
+            {'k': 'state', 'n': len(sf), 'bytes': sum(map(os.path.getsize, sf)), 'old': min(map(os.path.getmtime, sf)) if sf else None, 'max': 50},
+            {'k': 'audit', 'n': a['n'], 'bytes': None, 'old': a['o'], 'days': st['audit_days']}]}
+    return J(await off(go))
+
+
+@need('admin')
+async def data_post(r):
+    b = await r.json(); k = b.get('kind'); d = max(0, int(b.get('days') or 0)); t = time.time() - 86400 * d; u = r['u']['name']
+    def go():
+        if k == 'cap': return C.delete([x['id'] for x in S.q('select id from cap where t<?', t)], u)
+        if k == 'rec': i = [x['id'] for x in S.q('select id from rec where t1<?', t)]; REC.delete(i); REC.full = REC.used() > REC.quota(); return len(i)
+        if k == 'state':
+            n = 0
+            for x in os.listdir(SDIR):
+                p = os.path.join(SDIR, x)
+                if x.endswith('.json') and os.path.getmtime(p) < t: os.unlink(p); n += 1
+            return n
+        if k == 'audit':
+            if d < 30: raise ValueError('Audit log entries from the last 30 days cannot be deleted')
+            n = S.q('select count(*) n from audit where t<?', t)[0]['n']; S.q('delete from audit where t<?', t); return n
+        raise ValueError('Unknown data type')
+    n = await off(go); S.audit(u, 'data.delete', kind=k, older_than_days=d, count=n); return J({'deleted': n})
+
+
 async def reaper(app):
+    n = 0
     while True:
-        await asyncio.sleep(5)
+        await asyncio.sleep(5); n += 1
         try:
+            if n % 720 == 1: await off(prune_all)      # 한 시간마다 보관 기준을 넘은 데이터를 지운다
             await off(REC.sweep)
             if FAB and not SY['run']: await off(FAB.reap, sett()['idle_s'])
         except Exception: pass
@@ -1118,11 +1181,11 @@ async def down(app):
 def app():
     a = web.Application(middlewares=[guard], client_max_size=1 << 17); a.on_startup.append(up); a.on_shutdown.append(down); g, p = a.router.add_get, a.router.add_post
     g('/', index); a.router.add_static('/static', STATIC); p('/api/login', login); p('/api/logout', logout); g('/api/me', me); g('/api/tree', tree)
-    g('/api/sessions/{id}', sessions); g('/api/live/{id}', live); p('/api/cap', cap_start); g('/api/cap', cap_list); g('/api/cap/{cid}', cap_get); p('/api/cap/{cid}/stop', cap_stop)
+    g('/api/sessions/{id}', sessions); g('/api/live/{id}', live); p('/api/cap', cap_start); g('/api/cap', cap_list); p('/api/cap/delete', cap_delete); g('/api/cap/{cid}', cap_get); p('/api/cap/{cid}/stop', cap_stop)
     g('/api/cap/{cid}/compare', cap_compare); g('/api/cap/{cid}/zip', cap_zip); g('/api/cap/{cid}/{n:\\d+}/packets', cap_packets); g('/api/cap/{cid}/{n:\\d+}.pcap', cap_file)
     g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); p('/api/health', health_cancel); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/snapshot', snapshot)
     g('/api/cap/{cid}/{n:\\d+}/tcp', cap_tcp); g('/api/hostkeys', hostkeys); p('/api/hostkeys', hostkeys); p('/api/password', password)
-    g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); g('/api/overview', overview); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
+    g('/api/data', data_get); p('/api/data', data_post); g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/state/{id:[0-9a-f]{8}}', st_get); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); g('/api/overview', overview); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
 
 
 if __name__ == '__main__':

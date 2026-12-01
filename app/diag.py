@@ -108,7 +108,7 @@ def health(f, ids=None):
         if x.get('lazy'): return ok.append('%s: connection state, memory (vCenter)' % x['name'])
         if x.get('nossh'):
             if x.get('nonsx'): return ok.append('%s: connection state, memory (vCenter)' % x['name'])
-            return add('info', 'Hosts', x['name'], 'Only vCenter and NSX values were checked: ' + x['nossh'], x['id'], '', 'Register an ESX account in Integrations to check TEP, drops and DFW sessions')
+            return add('info', 'Hosts', x['name'], 'Only vCenter and NSX values were checked: ' + x['nossh'], x['id'], '', 'Log in with ESX root to check TEP, drops and DFW sessions')
         for b in V.hbfd(f, x)['rows']:
             if b[2]['v'] != 'up': add('bad', 'TEP', x['name'], '%s → %s %s' % (b[0], b[1], b[2]['v']), x['id'], 'bfd')
         o = f.ssh('host', x['ip']).run('esxcli network nic list')
@@ -279,7 +279,7 @@ def diagnose(f, q):
             else: add('warn', who + ' DFW', 'No DFW filter (in the Exclusion List or not on an NSX segment)', x['id']); pt(x['id'], e)
         else:
             h = f.idx.get('host:' + (X.get('hostid') or '')) or {}
-            add('info' if h.get('nossh') else 'unk', who, 'No ESX account for this host, so the vNIC and DFW were not checked' if h.get('nossh') else 'The vNIC was not found on the host. Sync the inventory')
+            add('info' if h.get('nossh') else 'unk', who, 'ESX root login is required on host %s to check the vNIC and DFW' % h.get('name', '') if h.get('nossh') else 'The vNIC was not found on the host. Sync the inventory', h.get('id', '') if h.get('nossh') else '')
     def dfw(x, who):
                 try:
                     o = f.ssh('host', x['host']).run('vsipioctl getfilterstat -f %s' % x['filter']); a = [int(z) for z in re.search(r'v4 drop:\s*(\d+)\s+(\d+)', o).groups()]; time.sleep(2)
@@ -405,7 +405,7 @@ def tep_mtu(f, size, src=None, dst=None):
     def one(j):
         n, ip, vmk, a, mtu, d, dn = j; o = f.ssh('host', ip).run('vmkping ++netstack=vxlan -d -s %d -c 3 -i 0.2 -W 1 -I %s %s 2>&1' % (size, vmk, d), timeout=20); m = re.search(r'(\d+) packets transmitted, (\d+) packets received', o); r = re.search(r'min/avg/max = \S+?/([\d.]+)', o); good = m and m.group(1) == m.group(2)
         return [n, vmk, a, dn, d, mtu, {'!': 'ok' if good else 'bad', 'v': 'Pass' if good else 'Failed'}, float(r.group(1)) if r else '', '' if good else (re.search(r'(Message too long|.*error.*)', o) or [m.group(0) if m else o.strip()[:80]])[0]]
-    if not ep: raise ValueError('No source host could be read. The test needs ESX root login on at least one NSX-prepared host (Integrations > Credentials, or Root login in Collection status)')
+    if not ep: raise ValueError('ESX root login is required on a source host. Select Run again and log in when asked')
     if not jobs: raise ValueError('No TEP pairs to test for this selection')
     if len(jobs) > 400: raise ValueError('Too many combinations (%d)' % len(jobs))
     with cf.ThreadPoolExecutor(8) as p: rows = list(p.map(one, jobs))

@@ -66,13 +66,28 @@ class Captures:
         d = {'id': cid, 't': time.time(), 'who': who, 'expr': '', 'secs': 0, 'state': 'done', 'upload': name, 'points': [{'id': '', 'name': name, 'expr': '', 'state': 'done', 'bytes': n, 'pkts': 0, 'warn': '', 'edge': None, 'dev': None, 'base': ''}], 'stop': False}
         self._save(d); self.store.audit(who, 'capture.upload', id=cid, name=name); return cid
 
+    def size(self, cid):
+        p = os.path.join(self.dir, cid)
+        return sum(e.stat().st_size for e in os.scandir(p)) if os.path.isdir(p) else 0
+
+    def delete(self, ids, who):
+        """끝난 캡처의 파일과 기록을 지운다. 실행 중인 것은 건드리지 않는다."""
+        n = 0
+        for cid in ids:
+            if cid in self.run or not re.fullmatch(r'[0-9a-f-]{1,40}', cid) or not self.store.q('select id from cap where id=?', cid): continue
+            shutil.rmtree(os.path.join(self.dir, cid), ignore_errors=True); self.store.q('delete from cap where id=?', cid); n += 1
+        if n: self.store.audit(who, 'capture.delete', count=n, ids=' '.join(ids[:20]))
+        return n
+
     def prune(self, keep=None, size=8 << 30):
-        keep = keep or (self.store.get('settings') or {}).get('keep', 200)
-        """오래된 캡처부터 지워 디스크가 차지 않게 한다(최근 200건, 8 GB)."""
-        tot = 0
-        for n, c in enumerate(self.store.q('select id from cap order by t desc')):
-            p = os.path.join(self.dir, c['id']); tot += sum(e.stat().st_size for e in os.scandir(p)) if os.path.isdir(p) else 0
-            if c['id'] not in self.run and (n >= keep or tot > size): shutil.rmtree(p, ignore_errors=True); self.store.q('delete from cap where id=?', c['id'])
+        """오래된 캡처부터 지워 디스크가 차지 않게 한다(보관 건수, 보관 일수, 8 GB)."""
+        st = self.store.get('settings') or {}; keep = keep or st.get('keep', 200); old = time.time() - 86400 * st.get('keep_days', 30)
+        tot, n = 0, 0
+        for i, c in enumerate(self.store.q('select id,t from cap order by t desc')):
+            tot += self.size(c['id'])
+            if c['id'] not in self.run and (i >= keep or tot > size or c['t'] < old): shutil.rmtree(os.path.join(self.dir, c['id']), ignore_errors=True); self.store.q('delete from cap where id=?', c['id']); n += 1
+        if n: self.store.audit('system', 'capture.prune', count=n)
+        return n
 
     def _all(self, d, fab):
         gate = threading.Barrier(len(d['points']))

@@ -85,3 +85,11 @@ nav h6{margin:8px 16px 4px;font-size:13px;font-weight:700;color:var(--fg)}nav se
 .n i.cv{display:grid;place-items:center}
 .n i.cv::before{content:'';width:6px;height:6px;border-right:1.6px solid var(--fg);border-bottom:1.6px solid var(--fg);opacity:.75;transform:rotate(-45deg);margin-left:-2px}
 .n i.cv.o::before{transform:rotate(45deg);margin:-3px 0 0}
+.stp{display:flex;gap:14px;padding:14px 0;border-top:1px solid var(--line,rgba(128,128,128,.25))}
+.stp:first-child{border-top:0;padding-top:0}
+.stp:last-child{padding-bottom:0}
+.stp .no{flex:none;width:26px;height:26px;border-radius:50%;display:grid;place-items:center;background:var(--soft);font-size:13px}
+.stp .grow{min-width:0}
+.nb{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:90;display:flex;gap:14px;align-items:center;padding:10px 14px;border-radius:8px;background:var(--card,#fff);color:var(--fg);border:1px solid var(--line,#ccd);box-shadow:0 8px 28px rgba(0,0,0,.25)}
+.toast.dlt{background:var(--card,#fff);color:var(--fg);border:1px solid var(--line,#ccd);align-items:center}.toast.dlt.ok{border-left:4px solid #2f8f5b}.toast.dlt.bad{border-left:4px solid var(--bad)}.toast.dlt button{background:none;border:0;color:inherit;cursor:pointer;min-height:0;padding:0 2px}
+.spin{display:inline-block;width:14px;height:14px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spn .8s linear infinite;vertical-align:-2px;flex:none}@keyframes spn{to{transform:rotate(360deg)}}
