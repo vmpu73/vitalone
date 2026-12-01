@@ -6,7 +6,7 @@ from devices import Fabric, STAT
 from vsphere import VC, peer
 from capture import Captures
 from jobs import Jobs
-import diag, inspect_, pkt, tempfile, ff, copy, watch, cmpstate
+import diag, inspect_, pkt, tempfile, ff, copy, watch, cmpstate, collect
 from record import Records
 
 T0 = time.time()
@@ -330,25 +330,6 @@ async def tep(r):
 @need('operator')
 async def trace(r):
     b = await r.json(); S.audit(r['u']['name'], 'test.traceflow', **{k: b.get(k) for k in ('src', 'dst', 'proto', 'port')}); return J(await off(diag.traceflow, await ready(), b))
-
-
-@need('operator')
-async def snapshot(r):
-    f, ids = await ready(), r.query.get('ids', '').split(','); xs = [f.idx[i] for i in ids if i in f.idx][:20]
-    if not xs: raise ValueError('Select an object')
-    S.audit(r['u']['name'], 'snapshot', targets=[x['name'] for x in xs])
-    def mk():
-        b = io.BytesIO()
-        with zipfile.ZipFile(b, 'w', zipfile.ZIP_DEFLATED) as z:
-            z.writestr('health.json', json.dumps(diag.health(f, {x['id'] for x in xs}), ensure_ascii=False, indent=1))
-            for x in xs:
-                for k, t, fn in inspect_.VIEWS.get(x['kind'], []):
-                    try: o = fn(f, x)
-                    except Exception as e: o = {'raw': 'Query failed: %s' % e}
-                    tx = o.get('raw') or ('\n\n'.join('[%s]\n%s\n%s' % (q['title'], '\n'.join('\t'.join(str(c.get('v') if isinstance(c, dict) else c) for c in w) for w in [q['cols']] + q['rows']), q['note']) for q in o['sections']) if 'sections' in o else '') or '\n'.join('\t'.join(str(c.get('v') if isinstance(c, dict) else c) for c in w) for w in [o['cols']] + o['rows'])
-                    z.writestr('%s-%s/%s.txt' % (x['kind'], ''.join(c if c.isalnum() or c in '.-' else '_' for c in x['name']), k), t + '\n' + o.get('note', '') + '\n\n' + tx)
-        return b.getvalue()
-    return web.Response(body=await off(mk), headers={'Content-Disposition': 'attachment; filename="snapshot-%s.zip"' % time.strftime('%Y%m%d-%H%M%S'), 'Content-Type': 'application/zip'})
 
 
 @need('viewer')
@@ -952,7 +933,7 @@ async def conn(r): return J(dict(STAT, open=FAB.opened() if FAB else 0, live=len
 
 
 def prune_all():
-    st = sett(); n = {'captures': C.prune(), 'recordings': REC.prune(st['rec_days'])}
+    st = sett(); n = {'captures': C.prune(), 'collections': COL.prune(), 'recordings': REC.prune(st['rec_days'])}
     t = time.time() - 86400 * st['audit_days']; n['audit'] = S.q('select count(*) n from audit where t<?', t)[0]['n']; n['audit'] and S.q('delete from audit where t<?', t)
     if any(n.values()): S.audit('system', 'data.prune', **n)
     return n
@@ -1162,6 +1143,30 @@ async def up(app):
 async def off_bg(f): return await off(f)
 
 
+COL = collect.Collect(S, lambda: FAB, label)
+
+
+@need('viewer')
+async def col_list(r): return J({'rows': await off(COL.list), 'max': {'obj': collect.MAXOBJ, 'dur': collect.MAXDUR, 'iv': collect.MINIV, 'runs': collect.RUNS}})
+
+
+@need('operator')
+async def col_post(r):
+    b = await r.json(); u = r['u']['name']; await ready()
+    if b.get('stop'): COL.doc(b['stop']); COL.stop(b['stop']); S.audit(u, 'collect.stop', id=b['stop']); return J({'ok': 1})
+    if b.get('delete'): n = await off(COL.delete, [str(i) for i in b['delete']][:200]); S.audit(u, 'collect.delete', n=n); return J({'deleted': n})
+    i = await off(COL.start, u, b); d = COL.doc(i); S.audit(u, 'collect.start', id=i, targets=[o['name'] for o in d['objs']], items=d['items'], minutes=d['dur'] // 60, interval=d['iv']); return J({'id': i})
+
+
+@need('viewer')
+async def col_get(r):
+    i, q = r.match_info['id'], r.query
+    if q.get('obj'): return J(await off(COL.series, i, q['obj']))
+    if q.get('log'): return J({'text': await off(COL.log, i, q['log'])})
+    if q.get('zip'): return web.Response(body=await off(COL.zip, i), headers={'Content-Disposition': 'attachment; filename="collection-%s.zip"' % time.strftime('%Y%m%d-%H%M%S', time.localtime(COL.doc(i)['t'])), 'Content-Type': 'application/zip'})
+    return J(await off(COL.result, i))
+
+
 async def halt_all():
     """장비에서 도는 것을 모두 멈춘다: 실시간 화면, 캡처, esxtop, 열린 연결."""
     n = {'live': len(LIVE), 'captures': len(C.run)}
@@ -1170,12 +1175,13 @@ async def halt_all():
             try: await w.close()
             except Exception: pass
     for d in C.run.values(): d['stop'] = True
+    COL.stop(skip=1)
     if FAB and getattr(FAB, 'hstop', None): FAB.hstop.set()
     if FAB and SY['run']: FAB.sstop.set()
     if FAB:
         for t in FAB.tops.values(): t.stop = True
     for _ in range(60):
-        if not C.run: break
+        if not C.run and not COL.run: break
         await asyncio.sleep(.5)
     await asyncio.sleep(1.5)
     return n
@@ -1197,6 +1203,7 @@ def act_state():
     if f and f.central and f.central.t and f.central.t.is_active(): conns.append({'dev': 'NSX Manager', 'ip': f.central.host, 'kind': 'Central CLI', 'idle': round(now - f.central.last), 'busy': f.central.busy})
     if f: conns += [{'dev': v.c.get('name') or v.c['addr'], 'ip': v.c['addr'], 'kind': 'vCenter API', 'idle': round(now - v.last), 'busy': v.busy} for v in f.vcs.values() if v.s]
     live = [{'name': (f.idx.get(i.split(':', 1)[-1] if i.startswith('top:') else i) or {}).get('name', i) if f else i, 'kind': 'esxtop' if i.startswith('top:') else 'Live values', 'viewers': len(w), 'who': WHO.get(i, '')} for i, w in LIVE.items()]
+    live += [{'name': ', '.join(o['name'] for o in d['objs']), 'kind': 'Timed collection', 'viewers': 1, 'who': d['who']} for d in list(COL.run.values())]
     caps = [{'id': d['id'], 'who': d['who'], 'points': len(d['points']), 'left': max(0, round(d['t'] + d['secs'] - now))} for d in C.run.values()]
     jobs = [dict(j, name=nm.get(j['dev'], j['dev'])) for j in JOBS.rows()]
     spans = [{'dev': nm.get(x['edge'], x['edge']), 'sid': x['sid']} for x in S.q('select * from span')]
@@ -1238,7 +1245,7 @@ def app():
     g('/', index); a.router.add_static('/static', STATIC); p('/api/login', login); p('/api/logout', logout); g('/api/me', me); g('/api/tree', tree)
     g('/api/sessions/{id}', sessions); g('/api/live/{id}', live); p('/api/cap', cap_start); g('/api/cap', cap_list); p('/api/cap/delete', cap_delete); g('/api/cap/{cid}', cap_get); p('/api/cap/{cid}/stop', cap_stop)
     g('/api/cap/{cid}/compare', cap_compare); g('/api/cap/{cid}/zip', cap_zip); g('/api/cap/{cid}/{n:\\d+}/packets', cap_packets); g('/api/cap/{cid}/{n:\\d+}.pcap', cap_file)
-    g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); g('/api/health/progress', health_prog); p('/api/health', health_cancel); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/snapshot', snapshot)
+    g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); g('/api/health/progress', health_prog); p('/api/health', health_cancel); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/collect', col_list); p('/api/collect', col_post); g('/api/collect/{id}', col_get)
     g('/api/cap/{cid}/{n:\\d+}/tcp', cap_tcp); g('/api/hostkeys', hostkeys); p('/api/hostkeys', hostkeys); p('/api/password', password)
     g('/api/data', data_get); p('/api/data', data_post); g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/state/{id:[0-9a-f]{8}}', st_get); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); p('/api/watch', watch_post); g('/api/logical', logical); g('/api/focus', focus_get); p('/api/focus', focus_put); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
 

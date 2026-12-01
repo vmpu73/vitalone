@@ -147,7 +147,8 @@ def diff(A, B, ta, tb):
                     if m is not None and n is not None and m != n: add('bad' if m and not n else 'warn' if n < m * .9 else 'info', it, f, str(m), str(n))
             if kind == 'edge' and k == 'bfd' and r.get('Last down (UTC)') != q.get('Last down (UTC)') and r.get('State') == q.get('State'): add('warn', it, 'Went down and recovered', r.get('Last down (UTC)'), q.get('Last down (UTC)'))
             if kind == 'host' and k == 'bfd' and (num(q.get('Flap')) or 0) > (num(r.get('Flap')) or 0): add('warn', it, 'Flap count', r.get('Flap'), q.get('Flap'), 'The tunnel went down and came back between the two states')
-            if k == 'hc' and r.get('State change (UTC)') and q.get('State change (UTC)') and r['State change (UTC)'] != q['State change (UTC)'] and r.get('State') == q.get('State'): add('warn', it, 'Went down and recovered', r['State change (UTC)'], q['State change (UTC)'])
+            # Standby Edge는 직접 점검하지 않고(성공 0회) 2분마다 받은 상태의 시각만 바꾼다. 직접 점검한 값으로만 판정한다
+            if k == 'hc' and (num(r.get('Success count')) or 0) > 0 and (num(q.get('Success count')) or 0) > 0 and r.get('State change (UTC)') and q.get('State change (UTC)') and r['State change (UTC)'] != q['State change (UTC)'] and r.get('State') == q.get('State'): add('warn', it, 'Went down and recovered', r['State change (UTC)'], q['State change (UTC)'])
             for f in ('Rx errors', 'Rx missed', 'No buffer', 'Tx drops', 'Rx drops'):
                 m, n = num(r.get(f)), num(q.get(f))
                 if k in ('ports', 'tun') and m is not None and n is not None and n > m: add('warn' if n - m >= 100 else 'info', it, f + ' increased', str(m), str(n), '+%d' % (n - m))
