@@ -265,12 +265,19 @@ async def ready():
 
 
 @need('viewer')
+async def health_cancel(r):
+    f = fab(); e = getattr(f, 'hstop', None)
+    if e: e.set()
+    S.audit(r['u']['name'], 'health-cancel'); return J({'ok': True})
+
+
+@need('viewer')
 async def health(r):
     async with r.app['hlock']:
         f = await ready(); q = r.query.get('ids'); ne, nh = len(f.tree_['edges']), sum(x.get('via') == 'ssh' for x in f.tree_['hosts'])
         # 규모가 크면 범위를 고르지 않은 점검은 NSX와 vCenter API만 읽는다
         ids = (set(q.split(',')) & set(f.idx) if q else set()) if q is not None or ne > 8 or nh > 16 else None
-        if ids and (sum(f.idx[i]['kind'] == 'edge' for i in ids) > 40 or len(ids) > 120): raise ValueError('Select up to 40 Edges and 80 hosts')
+        if ids and (sum(f.idx[i]['kind'] == 'edge' for i in ids) > 20 or sum(f.idx[i]['kind'] == 'host' for i in ids) > 40): raise ValueError('Select up to 20 Edges and 40 hosts per run')
         d = await off(diag.health, f, ids); n = lambda s: sum(z['sev'] == s for z in d['find']); await off(REC.one, 'health', 'health', 'Health check: critical %d, warning %d' % (n('bad'), n('warn')), r['u']['name'], d); keep('health', d); return J(d)
 
 
@@ -1046,6 +1053,7 @@ async def halt_all():
             try: await w.close()
             except Exception: pass
     for d in C.run.values(): d['stop'] = True
+    if FAB and getattr(FAB, 'hstop', None): FAB.hstop.set()
     if FAB:
         for t in FAB.tops.values(): t.stop = True
     for _ in range(60):
@@ -1112,7 +1120,7 @@ def app():
     g('/', index); a.router.add_static('/static', STATIC); p('/api/login', login); p('/api/logout', logout); g('/api/me', me); g('/api/tree', tree)
     g('/api/sessions/{id}', sessions); g('/api/live/{id}', live); p('/api/cap', cap_start); g('/api/cap', cap_list); g('/api/cap/{cid}', cap_get); p('/api/cap/{cid}/stop', cap_stop)
     g('/api/cap/{cid}/compare', cap_compare); g('/api/cap/{cid}/zip', cap_zip); g('/api/cap/{cid}/{n:\\d+}/packets', cap_packets); g('/api/cap/{cid}/{n:\\d+}.pcap', cap_file)
-    g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/snapshot', snapshot)
+    g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); p('/api/health', health_cancel); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/snapshot', snapshot)
     g('/api/cap/{cid}/{n:\\d+}/tcp', cap_tcp); g('/api/hostkeys', hostkeys); p('/api/hostkeys', hostkeys); p('/api/password', password)
     g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); g('/api/overview', overview); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
 

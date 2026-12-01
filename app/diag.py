@@ -1,5 +1,5 @@
 """현황 점검, 통신 진단, 세션 검색, TEP MTU 시험, Traceflow, TCP 분석."""
-import concurrent.futures as cf, ipaddress as ipa, re, secrets, time
+import concurrent.futures as cf, ipaddress as ipa, re, secrets, threading, time
 import analyzer, inspect_ as V
 from devices import js, num
 
@@ -27,6 +27,9 @@ def lbcache(f):
         with cf.ThreadPoolExecutor(8) as p:
             for q in p.map(one, t.lbs): o += q
         f.lbc = (time.time(), o[:500]); return f.lbc[1]
+
+
+HPAR = 4      # Health Check가 동시에 접속하는 장비 수
 
 
 def health(f, ids=None):
@@ -133,13 +136,17 @@ def health(f, ids=None):
     for x in f.tree_['hosts']:
         if x.get('down') and x not in Hs: add('bad', 'Hosts', x['name'], 'vCenter connection state %s' % x['down'], x['id'])
     jobs = [('NSX Manager', mgr, ()), ('NSX alarms', alarms, ()), ('vCenter', vcs, ())] + [(e['name'], edge, (e,)) for e in E] + [(h['name'], host, (h,)) for h in Hs]
-    with cf.ThreadPoolExecutor(12) as p:
-        fs = [(n, p.submit(fn, *a)) for n, fn, a in jobs]
+    stop = getattr(f, 'hstop', None) or threading.Event(); f.hstop = stop; stop.clear()
+    def dev(fn, x):      # 장비는 한 번에 HPAR대만 접속한다. 취소되면 아직 시작하지 않은 장비는 건너뛴다
+        if stop.is_set(): return add('unk', 'Check', x['name'], 'Cancelled before this device was checked', x['id'])
+        fn(x)
+    with cf.ThreadPoolExecutor(3) as pa, cf.ThreadPoolExecutor(HPAR) as pd:
+        fs = [(n, pa.submit(fn, *a) if not a else pd.submit(dev, fn, *a)) for n, fn, a in jobs]
         for n, r in fs:
             try: r.result()
             except Exception as e: add('unk', 'Check', n, str(e) or type(e).__name__)
     o = {'bad': 0, 'warn': 1, 'unk': 2, 'info': 3}
-    return {'t': time.time(), 'find': sorted(out, key=lambda z: (o[z['sev']], z['cat'])), 'ok': sorted(ok), 'edges': len(E), 'hosts': len(Hs), 'ne': len(f.tree_['edges']), 'nh': len(f.tree_['hosts']), 'ids': None if ids is None else list(ids), 'mgr': len(f.tree_['mgr'])}
+    return {'t': time.time(), 'find': sorted(out, key=lambda z: (o[z['sev']], z['cat'])), 'ok': sorted(ok), 'edges': len(E), 'hosts': len(Hs), 'ne': len(f.tree_['edges']), 'nh': len(f.tree_['hosts']), 'ids': None if ids is None else list(ids), 'par': HPAR, 'cancelled': stop.is_set(), 'mgr': len(f.tree_['mgr'])}
 
 
 def find_sessions(f, q):

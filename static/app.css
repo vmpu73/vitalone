@@ -79,3 +79,9 @@ nav h6{margin:8px 16px 4px;font-size:13px;font-weight:700;color:var(--fg)}nav se
 .cbh{padding:7px 12px 3px;font-size:12px;font-weight:600;color:var(--mut)}.pkf.okf{border-color:#2f8f5b;background:color-mix(in srgb,#2f8f5b 9%,var(--card))}.pkf.badf{border-color:var(--bad);background:color-mix(in srgb,var(--bad) 8%,var(--card))}
 [hidden]{display:none!important}.lg-panel .lg-brand .mark path:last-child{stroke:var(--fg)}.tlb+.tbw>.scroll,.tbw.inv>.scroll{max-height:calc(100vh - 290px)}.kpi b{white-space:nowrap}.kpi>b{font-size:clamp(18px,1.55vw,27px)}.n.g i{width:14px}
 .pkf{width:100%}.cmdl button{display:flex!important;flex-direction:row!important;justify-content:space-between;gap:20px;align-items:baseline}.cmdl button b{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.cmdl button span{color:var(--mut);text-align:right;flex:none;max-width:55%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.n i.tg{width:20px;height:22px;margin:0 -2px 0 -6px;display:grid;place-items:center;border-radius:4px;cursor:pointer}
+.n i.tg:hover{background:color-mix(in srgb,currentColor 16%,transparent);color:inherit}
+.vt .n.g{cursor:pointer}
+.n i.cv{display:grid;place-items:center}
+.n i.cv::before{content:'';width:6px;height:6px;border-right:1.6px solid var(--fg);border-bottom:1.6px solid var(--fg);opacity:.75;transform:rotate(-45deg);margin-left:-2px}
+.n i.cv.o::before{transform:rotate(45deg);margin:-3px 0 0}
