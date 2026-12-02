@@ -22,8 +22,9 @@ s = re.sub(r'<vmw:CoresPerSocket[^>]*>\d+</vmw:CoresPerSocket>\s*', '', s)
 dep = '<DeploymentOptionSection><Info>Form factor</Info>\n' + ''.join('<Configuration ovf:id="%s"%s><Label>%s (%d vCPU, %d GB)</Label><Description>Up to %s hosts, %s VMs, %d Edges, %d T1 gateways, %s segments, %s virtual servers, %d vCenters. %d concurrent live objects, %d GB of recordings. Recommended disk %d GB</Description></Configuration>\n' % (z['key'], ' ovf:default="true"' if z['key'] == 'small' else '', z['name'], z['cpu'], z['ram'], format(z['hosts'], ','), format(z['vms'], ','), z['edges'], z['t1'], format(z['segs'], ','), format(z['vs'], ','), z['vcs'], z['live'], z['recgb'], z['disk']) for z in ff.ALL) + '</DeploymentOptionSection>\n'
 s = re.sub(r'(<VirtualSystem[ >])', lambda m: dep + m.group(1), s, count=1)
 s = s.replace('</VirtualSystem>', sec + '</VirtualSystem>', 1); s = re.sub(r'<vmw:ExtraConfig[^>]*vmw:key="(guestinfo|nvram|migrate|pciBridge)[^>]*/>\s*', '', s); s = re.sub(r'<File ovf:href="[^"]*\.nvram"[^>]*/>\s*', '', s)
-s = s.replace('nts-build', 'vitalone') if 'nts-build-disk' in s else s
-for p in glob.glob(os.path.dirname(f) + '/nts-build*.vmdk'): os.rename(p, p.replace('nts-build-', 'vitalone-'))
+vm = os.path.basename(f)[:-4]  # 빌드 VM 이름(nts-build, nts-build-2338 등) — 결과 파일 이름은 vitalone
+s = s.replace(vm, 'vitalone') if vm.startswith('nts-build') else s
+for p in glob.glob(os.path.dirname(f) + '/%s-*.vmdk' % glob.escape(vm)): os.rename(p, os.path.join(os.path.dirname(p), 'vitalone' + os.path.basename(p)[len(vm):]))
 for q in glob.glob(os.path.dirname(f) + '/*.vmdk'): s = re.sub(r'(<File ovf:href="%s"[^>]*ovf:size=")\d+' % re.escape(os.path.basename(q)), r'\g<1>%d' % os.path.getsize(q), s)  # 내보내기는 가상 디스크 크기를 적는다 — vSphere Client 진행률이 어긋난다
 nv = re.search(r'<File[^>]*nvram', s); assert not nv; os.remove(f); f = os.path.dirname(f) + '/vitalone.ovf'; open(f, 'w').write(s)
 fs = [f] + sorted(glob.glob(os.path.dirname(f) + '/*.vmdk')); h = lambda p: hashlib.file_digest(open(p, 'rb'), 'sha256').hexdigest()
