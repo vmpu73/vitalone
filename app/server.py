@@ -1,7 +1,8 @@
-import asyncio, calendar, datetime, io, ipaddress, json, os, re, secrets, shutil, ssl, subprocess, sys, time, zipfile
+import asyncio, calendar, urllib.parse, datetime, io, ipaddress, json, os, re, secrets, shutil, ssl, subprocess, sys, time, zipfile
 from aiohttp import web, WSMsgType
 sys.path.insert(0, os.path.dirname(__file__))
 from store import Store, ROLES
+import xlsx
 from devices import Fabric, STAT
 from vsphere import VC, peer
 from capture import Captures
@@ -168,14 +169,14 @@ async def rec_at(r):
 
 @need('viewer')
 async def rec_csv(r):
-    i = r.match_info['id']; m = S.q('select * from rec where id=?', i)
+    """기록 하나를 CSV 또는 Excel(데이터 + 요약)로"""
+    i = r.match_info['id']; m = S.q('select * from rec where id=?', i); fm = r.query.get('f', 'csv')
     if not m: raise ValueError('Recording not found')
+    if fm not in ('csv', 'xlsx'): raise ValueError('Download as CSV or Excel')
+    m = m[0]
     def go():
-        from record import flat
-        R = [(t, flat(m[0]['kind'], d)) for t, d in REC.rows(i)]
-        c = []; [c.append(q) for _, d in R for q in d if q not in c]; e = lambda v: '"' + str(v).replace('"', '""') + '"'
-        return '\ufeff' + '\r\n'.join([','.join(['"Time"'] + [e(q) for q in c])] + [','.join([e(time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)))] + [e(d.get(q, '')) for q in c]) for t, d in R])
-    S.audit(r['u']['name'], 'record.csv', id=i); return web.Response(body=(await off(go)).encode(), headers={'Content-Disposition': 'attachment; filename="record-%s.csv"' % i, 'Content-Type': 'text/csv; charset=utf-8'})
+        h, R = rec_table(m); return csv_text(h, R) if fm == 'csv' else xlsx.book([('Data', h, R), ('Summary', SUMH, summary_rows(h, R))])
+    S.audit(r['u']['name'], 'record.download', id=i, f=fm); return dl(await off(go), fname(m['note'] or m['kind'], m['name'], time.strftime('%Y-%m-%d_%H%M', time.localtime(m['t0']))), fm)
 
 
 @need('viewer')
@@ -194,58 +195,97 @@ def span(r):
 async def met_get(r): a, b = span(r); return J(await off(REC.series, r.query['obj'], r.query['kind'], a, b, min(5000, int(r.query.get('max', 1500)))))
 
 
+def tzname():
+    z = time.strftime('%z'); return 'UTC%s:%s' % (z[:3], z[3:])
+
+
+def fstamp(t): return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)) if t else ''
+
+
+def csv_text(head, rows):
+    """분석용 CSV: UTF-8 BOM(Excel에서 한글이 깨지지 않게), 숫자는 숫자로"""
+    e = lambda v: '"' + str('' if v is None else v).replace('"', '""') + '"'
+    return '\ufeff' + '\r\n'.join(','.join(str(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else e(v) for v in r) for r in [head] + rows) + '\r\n'
+
+
+def summary_rows(head, rows):
+    """열마다 표본 · 최저 · 평균 · 최고 · 최고 시각"""
+    o = []
+    for j, h in enumerate(head[1:], 1):
+        v = [(r[j], r[0]) for r in rows if j < len(r) and isinstance(r[j], (int, float)) and not isinstance(r[j], bool)]
+        if v: mx = max(v); o.append([h, len(v), min(x for x, _ in v), round(sum(x for x, _ in v) / len(v), 3), mx[0], mx[1]])
+    return o
+
+
+SUMH = ['Metric', 'Samples', 'Lowest', 'Average', 'Highest', 'Highest at']
+
+
+def rec_table(m):
+    """기록 하나 → 머리글 · 행(첫 열 시간, 항목마다 열)"""
+    from record import flat
+    R = [(t, flat(m['kind'], d)) for t, d in REC.rows(m['id'])]; c = []; [c.append(q) for _, d in R for q in d if q not in c]
+    return ['Time (%s)' % tzname()] + c, [[fstamp(t)] + [d.get(q, '') for q in c] for t, d in R]
+
+
+def fname(*a): return re.sub(r'[\\/:*?"<>|\s]+', '_', '_'.join(str(x) for x in a if x))[:120].strip('_')
+
+
+def dl(body, name, fm):
+    ct = {'csv': 'text/csv; charset=utf-8', 'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'zip': 'application/zip'}[fm]
+    return web.Response(body=body if isinstance(body, bytes) else body.encode(), headers={'Content-Disposition': "attachment; filename*=UTF-8''%s.%s" % (urllib.parse.quote(name), fm), 'Content-Type': ct})
+
+
 @need('viewer')
 async def met_export(r):
-    """여러 대상, 여러 항목을 한 파일로. 줄이지 않은 원래 표본을 내보낸다."""
+    """여러 대상 · 여러 항목을 분석용 표 하나로: 첫 열 시간, 항목마다 열(대상이 여럿이면 열 이름 앞에 대상). CSV 또는 Excel(데이터 + 요약 시트)"""
     a, b = span(r); S_ = json.loads(r.query['s'])[:30]; fm = r.query.get('f', 'csv')
+    if fm not in ('csv', 'xlsx'): raise ValueError('Download as CSV or Excel')
     def go():
-        # 분석용 표: 첫 열 시간(위에서 아래로), 항목마다 열 하나. 대상이 여럿이면 열 이름 앞에 대상 이름
         cols, rows = [], {}
         one = len({x.get('name', '') for x in S_}) <= 1
         for x in S_:
             for t, d in REC.series(x['obj'], x['kind'], a, b, 10 ** 9)['rows']:
-                k_t = int(round(t)); row = rows.setdefault(k_t, {})
+                row = rows.setdefault(int(round(t)), {})
                 for k, v in d.items():
                     if x.get('m') and k not in x['m']: continue
                     c = k if one else '%s · %s' % (x.get('name', ''), k)
                     if c not in cols: cols.append(c)
                     row[c] = v
-        T = sorted(rows)
-        if fm == 'json': return json.dumps([dict({'time': time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(t))}, **{c: rows[t][c] for c in cols if c in rows[t]}) for t in T], ensure_ascii=False, indent=0)
-        e = lambda v: '"' + str(v).replace('"', '""') + '"'
-        return '\ufeff' + '\r\n'.join([','.join(['"Time"'] + [e(c) for c in cols])] + [','.join([e(time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)))] + [str(rows[t].get(c, '')) for c in cols]) for t in T]) + '\r\n'
-    if fm not in ('csv', 'json'): raise ValueError('Unsupported export format')
-    S.audit(r['u']['name'], 'metrics.export', n=len(S_), f=fm); return web.Response(body=(await off(go)).encode(), headers={'Content-Disposition': 'attachment; filename="vitalone-%s.%s"' % (time.strftime('%Y%m%d-%H%M%S'), fm), 'Content-Type': 'text/csv; charset=utf-8' if fm == 'csv' else 'application/json'})
+        head = ['Time (%s)' % tzname()] + cols; R = [[fstamp(t)] + [rows[t].get(c, '') for c in cols] for t in sorted(rows)]
+        return csv_text(head, R) if fm == 'csv' else xlsx.book([('Data', head, R), ('Summary', SUMH, summary_rows(head, R))])
+    nm = fname('VitalOne', '-'.join(sorted({x.get('name', '') for x in S_}))[:60], time.strftime('%Y-%m-%d_%H%M', time.localtime(a)))
+    S.audit(r['u']['name'], 'metrics.export', n=len(S_), f=fm); return dl(await off(go), nm, fm)
 
 
 @need('viewer')
 async def rec_zip(r):
-    """선택한 기록을 분석용 CSV로 묶는다: 기록마다 시계열 표 하나(첫 열 시간, 항목마다 열) + 목록.csv"""
-    ids = r.query.get('ids', '').split(',')[:300]; fd, p = tempfile.mkstemp(dir=REC.dir, suffix='.zip'); os.close(fd)
+    """고른 기록 여러 개: Excel이면 한 파일(목록 시트 + 기록마다 시트), CSV면 zip(기록마다 CSV + index.csv)"""
+    ids = r.query.get('ids', '').split(',')[:300]; fm = r.query.get('f', 'xlsx')
+    if fm not in ('csv', 'xlsx'): raise ValueError('Download as CSV or Excel')
     def go():
-        from record import flat
-        REC.sweep(True); e = lambda v: '"' + str(v).replace('"', '""') + '"'; ts = lambda t: time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)) if t else ''
-        tz = time.strftime('%z'); tz = 'UTC%s:%s' % (tz[:3], tz[3:]); idx, used = [], set()
-        with zipfile.ZipFile(p, 'w', zipfile.ZIP_DEFLATED) as z:
-            for i in ids:
-                m = S.q('select * from rec where id=?', i)
-                if not m or not os.path.exists(REC.path(i)): continue
-                m = m[0]; R = [(t, flat(m['kind'], d)) for t, d in REC.rows(i)]; c = []; [c.append(q) for _, d in R for q in d if q not in c]
-                base = re.sub(r'[\\/:*?"<>|\s]+', '_', '%s_%s_%s' % (m['note'] or m['kind'], m['name'], time.strftime('%Y-%m-%d_%H%M', time.localtime(m['t0']))))[:120].strip('_'); fn = base + '.csv'; k = 2
-                while fn in used: fn = '%s_%d.csv' % (base, k); k += 1
-                used.add(fn)
-                z.writestr(fn, '\ufeff' + '\r\n'.join([','.join(['"Time (%s)"' % tz] + [e(q) for q in c])] + [','.join([e(ts(t))] + [str(d[q]) if isinstance(d.get(q), (int, float)) else e(d.get(q, '')) for q in c]) for t, d in R]) + '\r\n')
-                idx.append([fn, m['note'], m['name'], m['kind'], ts(m['t0']), ts(m['t1']), m['n'], ts(m['exp']) if m['exp'] else '', m['who']])
-            z.writestr('index.csv', '\ufeff' + '\r\n'.join(','.join(e(v) for v in x) for x in [['File', 'Recording', 'Object', 'Type', 'Start (%s)' % tz, 'End', 'Samples', 'Kept until', 'By']] + idx) + '\r\n')
-    try:
-        await off(go); S.audit(r['u']['name'], 'record.zip', n=len(ids)); w = web.StreamResponse(headers={'Content-Disposition': 'attachment; filename="VitalOne-recordings-%s.zip"' % time.strftime('%Y%m%d-%H%M%S'), 'Content-Type': 'application/zip', 'Content-Length': str(os.path.getsize(p))}); await w.prepare(r)
-        with open(p, 'rb') as h:
-            while True:
-                b = h.read(1 << 18)
-                if not b: break
-                await w.write(b)
-        await w.write_eof(); return w
-    finally: os.unlink(p)
+        REC.sweep(True); idx, sheets, used = [], [], set()
+        for i in ids:
+            m = S.q('select * from rec where id=?', i)
+            if not m or not os.path.exists(REC.path(i)): continue
+            m = m[0]; h, R = rec_table(m); base = fname(m['note'] or m['kind'], m['name'], time.strftime('%Y-%m-%d_%H%M', time.localtime(m['t0']))) if fm == 'csv' else fname(m['name'][:14], time.strftime('%m-%d %H%M%S', time.localtime(m['t0']))); fn, k = base, 2
+            while fn in used: fn = '%s_%d' % (base, k); k += 1
+            used.add(fn); sheets.append((fn, h, R))
+            idx.append([fn + ('.csv' if fm == 'csv' else ''), m['note'], m['name'], m['kind'], fstamp(m['t0']), fstamp(m['t1']), m['n'], fstamp(m['exp']) if m['exp'] else '', m['who']])
+        ih = ['File' if fm == 'csv' else 'Sheet', 'Recording', 'Object', 'Type', 'Start (%s)' % tzname(), 'End', 'Samples', 'Kept until', 'By']
+        if fm == 'xlsx': return xlsx.book([('Index', ih, [[x[0][:31]] + x[1:] for x in idx])] + sheets)
+        o = io.BytesIO()
+        with zipfile.ZipFile(o, 'w', zipfile.ZIP_DEFLATED) as z:
+            for fn, h, R in sheets: z.writestr(fn + '.csv', csv_text(h, R))
+            z.writestr('index.csv', csv_text(ih, idx))
+        return o.getvalue()
+    S.audit(r['u']['name'], 'record.download', n=len(ids), f=fm); return dl(await off(go), 'VitalOne-recordings-' + time.strftime('%Y-%m-%d_%H%M'), fm if fm == 'xlsx' else 'zip')
+
+
+@need('viewer')
+async def xlsx_post(r):
+    """화면의 표를 Excel로(머리글 · 행을 받아 그대로)"""
+    b = await r.json(); head = [str(h)[:200] for h in (b.get('head') or [])][:200]; rows = (b.get('rows') or [])[:200000]
+    nm = fname(str(b.get('name') or 'VitalOne')); return dl(await off(xlsx.book, [(nm[:31] or 'Data', head, rows)]), nm, 'xlsx')
 
 
 @need('viewer')
@@ -1207,7 +1247,9 @@ async def col_get(r):
     i, q = r.match_info['id'], r.query
     if q.get('obj'): return J(await off(COL.series, i, q['obj']))
     if q.get('log'): return J({'text': await off(COL.log, i, q['log'])})
-    if q.get('zip'): return web.Response(body=await off(COL.zip, i), headers={'Content-Disposition': 'attachment; filename="collection-%s.zip"' % time.strftime('%Y%m%d-%H%M%S', time.localtime(COL.doc(i)['t'])), 'Content-Type': 'application/zip'})
+    if q.get('zip') or q.get('f'):
+        fm = 'csv' if q.get('f') == 'csv' else 'xlsx'; d_ = COL.doc(i)
+        return dl(await off(COL.export, i, fm), fname('VitalOne-collection', d_.get('name'), time.strftime('%Y-%m-%d_%H%M', time.localtime(d_['t']))), 'xlsx' if fm == 'xlsx' else 'zip')
     return J(await off(COL.result, i))
 
 
@@ -1305,7 +1347,7 @@ def app():
     g('/api/cap/{cid}/compare', cap_compare); g('/api/cap/{cid}/zip', cap_zip); g('/api/cap/{cid}/{n:\\d+}/packets', cap_packets); g('/api/cap/{cid}/{n:\\d+}.pcap', cap_file)
     g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); g('/api/health/progress', health_prog); p('/api/health', health_cancel); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/calls', calls); g('/api/collect', col_list); p('/api/collect', col_post); g('/api/collect/{id}', col_get)
     g('/api/cap/{cid}/{n:\\d+}/tcp', cap_tcp); g('/api/hostkeys', hostkeys); p('/api/hostkeys', hostkeys); p('/api/password', password)
-    g('/api/data', data_get); p('/api/data', data_post); g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); g('/api/devlogin', devlogin); p('/api/devlogin', devlogin); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/rec/on', rec_on); g('/api/rec/space', rec_space); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/state/{id:[0-9a-f]{8}}', st_get); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); p('/api/watch', watch_post); g('/api/logical', logical); g('/api/focus', focus_get); p('/api/focus', focus_put); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
+    g('/api/data', data_get); p('/api/data', data_post); g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); g('/api/devlogin', devlogin); p('/api/devlogin', devlogin); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); p('/api/xlsx', xlsx_post); g('/api/rec/on', rec_on); g('/api/rec/space', rec_space); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/state/{id:[0-9a-f]{8}}', st_get); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); p('/api/watch', watch_post); g('/api/logical', logical); g('/api/focus', focus_get); p('/api/focus', focus_put); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
 
 
 if __name__ == '__main__':

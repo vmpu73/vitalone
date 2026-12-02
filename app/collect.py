@@ -143,16 +143,28 @@ class Collect:
         if not os.path.exists(p): raise ValueError('File not found')
         return gzip.open(p, 'rt').read()[-2000000:]
 
-    def zip(self, i):
-        r = self.result(i); nm = {o['id']: o['name'] for o in r['objs']}; b = io.BytesIO(); iso = lambda t: time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)) if t else ''
-        def sheet(h, R): s = io.StringIO(); w = csv.writer(s); w.writerow(h); w.writerows(R); return '\ufeff' + s.getvalue()
+    def export(self, i, fm='xlsx'):
+        """수집 한 건을 분석용으로: 개체마다 시계열 표(첫 열 시간, 메트릭마다 열) + 요약 + 변경. Excel 한 파일 또는 CSV zip(상태 표 · 로그 원문 포함)"""
+        import xlsx
+        r = self.result(i); nm = {o['id']: o['name'] for o in r['objs']}; iso = lambda t: time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)) if t else ''
+        z_ = time.strftime('%z'); tz = 'UTC%s:%s' % (z_[:3], z_[3:]); per = {}
+        for t, x, o in self.live(i):
+            d = per.setdefault(x, {'cols': [], 'rows': {}}); row = d['rows'].setdefault(int(round(t)), {})
+            for k, v in o.items():
+                if k not in d['cols']: d['cols'].append(k)
+                row[k] = v
+        data = [(nm.get(x, x), ['Time (%s)' % tz] + d['cols'], [[iso(t)] + [d['rows'][t].get(c, '') for c in d['cols']] for t in sorted(d['rows'])]) for x, d in per.items()]
+        sh = ('Summary', ['Object', 'Metric', 'Samples', 'Lowest', 'Average', 'Highest', 'Highest at', 'Last'], [s_[:6] + [iso(s_[6]), s_[7]] for s_ in r['sum']])
+        ch = ('Changes', ['Between', 'And', 'Severity', 'Device', 'Object', 'Type', 'Item', 'What changed', 'Before', 'After', 'Note'], [[iso(c['t0']), iso(c['t1']), c['sev'], c['dev'], c['obj'], c['cat'], c['item'], c['what'], c['a'], c['b'], c.get('why', '')] for c in r['changes']])
+        if fm == 'xlsx': return xlsx.book([sh] + data + ([ch] if r['changes'] else []))
+        def sheet(h, R): s_ = io.StringIO(); w = csv.writer(s_); w.writerow(h); w.writerows(R); return '\ufeff' + s_.getvalue()
+        b = io.BytesIO()
         with zipfile.ZipFile(b, 'w', zipfile.ZIP_DEFLATED) as z:
-            z.writestr('collection.json', json.dumps({k: v for k, v in r.items() if k not in ('sum', 'changes')}, ensure_ascii=False, indent=1))
-            z.writestr('summary.csv', sheet(['Object', 'Metric', 'Samples', 'Lowest', 'Average', 'Highest', 'Highest at', 'Last'], [s[:6] + [iso(s[6]), s[7]] for s in r['sum']]))
-            z.writestr('values.csv', sheet(['Time', 'Object', 'Metric', 'Value'], ([iso(t), nm.get(x, x), k, v] for t, x, o in self.live(i) for k, v in o.items())))
-            z.writestr('changes.csv', sheet(['Between', 'And', 'Severity', 'Device', 'Object', 'Type', 'Item', 'What changed', 'Before', 'After', 'Note'], [[iso(c['t0']), iso(c['t1']), c['sev'], c['dev'], c['obj'], c['cat'], c['item'], c['what'], c['a'], c['b'], c['why']] for c in r['changes']]))
+            z.writestr('summary.csv', sheet(sh[1], sh[2]))
+            for n, h, R in data: z.writestr('values_%s.csv' % re.sub(r'[^\w.-]+', '_', n), sheet(h, R))
+            z.writestr('changes.csv', sheet(ch[1], ch[2]))
             for t, n, tag in r['states']:
-                for k, v in json.load(gzip.open(self.p(i, n), 'rt')).items(): z.writestr('state/%s-%s/%s.txt' % (time.strftime('%H%M%S', time.localtime(t)), tag, re.sub(r'[^\w .-]', '_', k)), '\n'.join(v['raw'] if 'raw' in v else ['\t'.join(map(str, w)) for w in [v['cols']] + v['rows']]))
+                for k, v in json.load(gzip.open(self.p(i, n), 'rt')).items(): z.writestr('state/%s-%s/%s.txt' % (time.strftime('%H%M%S', time.localtime(t)), tag, re.sub(r'[^\w .-]', '_', k)), '\n'.join(v['raw'] if 'raw' in v else ['\t'.join(map(str, w)) for w in [v.get('cols', [])] + v.get('rows', [])]))
             for n in r['logs']: z.writestr('log/%s.txt' % n, gzip.open(self.p(i, 'log-%s.txt.gz' % n), 'rt').read())
         return b.getvalue()
 

@@ -280,8 +280,17 @@ def health(f, ids, only=None):
 def find_sessions(f, q):
     """모든 Active 게이트웨이 인터페이스와 모든 vNIC에서 한 번에 찾는다."""
     ip = str(ipa.ip_address(q['ip'])); port = str(int(q['port'])) if q.get('port') else ''; seen, jobs = set(), []
-    dev = set(q['ids'].split(',')) if q.get('ids') else None
-    if dev is None: raise ValueError('Add the Edges or hosts to search to Focus first')
+    dev = set(q['ids'].split(',')) if q.get('ids') else None; scope = []; login = None
+    if dev is None:      # 장비를 고르지 않으면 이 IP가 지나는 곳을 스스로 찾는다: VM이면 그 vNIC의 호스트, 그리고 Edge의 게이트웨이 방화벽
+        t = f.topo(); z = t.locate(ip); dev = {e['id'] for e in f.tree_['edges'] if not e.get('error')}
+        if z.get('hid'): dev.add(z['hid']); scope.append('VM %s (%s) on host %s: DFW of its vNIC' % (z.get('vm'), ip, z.get('host') or '?'))
+        elif z.get('vm'):
+            h = next((x for x in f.tree_['hosts'] if x['name'] == z.get('host') or x['id'] == 'host:' + str(z.get('hostid') or '')), None)
+            if h and (h.get('nossh') or h.get('error')): scope.append('VM %s runs on host %s. Its distributed firewall can be read after an ESX root login to that host' % (z.get('vm'), h['name'])); login = h['id']
+            else: scope.append('VM %s uses this IP but its vNIC was not found on host %s' % (z.get('vm'), z.get('host') or '?'))
+        else: scope.append('No VM in the inventory uses this IP, so DFW was not searched')
+        if z.get('seg'): scope.append('Segment %s, gateway %s' % (z['seg'], z.get('gw_name') or '?'))
+        scope.append('Gateway firewall (GFW) on the active interfaces of %d Edge(s)' % len([e for e in f.tree_['edges'] if not e.get('error')]))
     note = ''; own = {}
     for k in ('edges', 'hosts'):
         for d in f.tree_[k]:
@@ -315,7 +324,11 @@ def find_sessions(f, q):
                     k = (t, n if t == 'DFW' else x['edge'] + x['lif'], s['proto'], s['src'], s['dst'], s['dir'])
                     if k not in seen: seen.add(k); s.pop('raw', None); rows.append(dict(s, where=t, at=n, id=x['id']))
             except Exception as e: errs.append('%s: %s' % (n, e))
-    return {'rows': rows[:2000], 'total': len(rows), 'points': len(jobs), 'errors': errs + ([note] if note else [])}
+    why = ''
+    if not rows:
+        why = ('No point to search: this IP is not a VM on an NSX segment and no Edge has a gateway firewall interface for it.' if not jobs else
+               'No connection with this address exists right now at the %d points searched. Firewall tables hold only current connections: start the traffic and search again, or turn on repeated search.' % len(jobs))
+    return {'rows': rows[:2000], 'total': len(rows), 'points': len(jobs), 'errors': errs + ([note] if note else []), 'scope': scope, 'why': why, 'login': login, 'where': sorted({n for _, _, n in jobs})[:50]}
 
 
 class Topo:
