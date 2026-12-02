@@ -199,14 +199,21 @@ async def met_export(r):
     """여러 대상, 여러 항목을 한 파일로. 줄이지 않은 원래 표본을 내보낸다."""
     a, b = span(r); S_ = json.loads(r.query['s'])[:30]; fm = r.query.get('f', 'csv')
     def go():
-        o = []
+        # 분석용 표: 첫 열 시간(위에서 아래로), 항목마다 열 하나. 대상이 여럿이면 열 이름 앞에 대상 이름
+        cols, rows = [], {}
+        one = len({x.get('name', '') for x in S_}) <= 1
         for x in S_:
             for t, d in REC.series(x['obj'], x['kind'], a, b, 10 ** 9)['rows']:
+                k_t = int(round(t)); row = rows.setdefault(k_t, {})
                 for k, v in d.items():
-                    if not x.get('m') or k in x['m']: o.append((t, x.get('name', ''), k, v))
-        o.sort()
-        if fm == 'json': return json.dumps([{'time': time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(t)), 'object': n, 'metric': k, 'value': v} for t, n, k, v in o], ensure_ascii=False, indent=0)
-        e = lambda v: '"' + str(v).replace('"', '""') + '"'; return '﻿"Time","Object","Item","Value"\r\n' + '\r\n'.join(','.join((e(time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t))), e(n), e(k), str(v))) for t, n, k, v in o)
+                    if x.get('m') and k not in x['m']: continue
+                    c = k if one else '%s · %s' % (x.get('name', ''), k)
+                    if c not in cols: cols.append(c)
+                    row[c] = v
+        T = sorted(rows)
+        if fm == 'json': return json.dumps([dict({'time': time.strftime('%Y-%m-%dT%H:%M:%S%z', time.localtime(t))}, **{c: rows[t][c] for c in cols if c in rows[t]}) for t in T], ensure_ascii=False, indent=0)
+        e = lambda v: '"' + str(v).replace('"', '""') + '"'
+        return '\ufeff' + '\r\n'.join([','.join(['"Time"'] + [e(c) for c in cols])] + [','.join([e(time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)))] + [str(rows[t].get(c, '')) for c in cols]) for t in T]) + '\r\n'
     if fm not in ('csv', 'json'): raise ValueError('Unsupported export format')
     S.audit(r['u']['name'], 'metrics.export', n=len(S_), f=fm); return web.Response(body=(await off(go)).encode(), headers={'Content-Disposition': 'attachment; filename="vitalone-%s.%s"' % (time.strftime('%Y%m%d-%H%M%S'), fm), 'Content-Type': 'text/csv; charset=utf-8' if fm == 'csv' else 'application/json'})
 
@@ -230,6 +237,18 @@ async def rec_zip(r):
                 await w.write(b)
         await w.write_eof(); return w
     finally: os.unlink(p)
+
+
+@need('viewer')
+async def rec_space(r):
+    """기록 공간 사용량과 한도(크기별). 90%를 넘으면 오래된 기록부터 지운다"""
+    return J({'used': await off(REC.used), 'quota': REC.quota()})
+
+
+@need('viewer')
+async def rec_on(r):
+    """지금 녹화 중인 대상(화면을 다시 열어도 녹화 표시를 이어 가려고)"""
+    REC.sweep(); return J([{'kind': k, 'obj': o, 't0': v.get('t0', 0), 'note': v.get('note', '')} for (k, o), v in list(REC.on.items())])
 
 
 @need('operator')
@@ -361,7 +380,7 @@ async def topper(i):
         for w in list(LIVE.get(i, ())):
             try: await asyncio.wait_for(w.send_json(msg), 3)
             except Exception: LIVE.get(i, set()).discard(w)
-    LIVE.pop(i, None); await off(REC.stop, [('top', i[4:])]); f = FAB; t = f and f.tops.pop(i[4:], None)
+    LIVE.pop(i, None); f = FAB; t = f and f.tops.pop(i[4:], None)  # 녹화는 바로 끝내지 않는다: 90초 안에 돌아오면 이어 쓰고, 아니면 REC 가 끝낸다
     if t: t.stop = True
 
 
@@ -410,7 +429,7 @@ async def poller(i):
             e.clear()
             try: await asyncio.wait_for(e.wait(), left)
             except asyncio.TimeoutError: break
-    LIVE.pop(i, None); WAKE.pop(i, None); await off(REC.stop, [('live', i)])
+    LIVE.pop(i, None); WAKE.pop(i, None)  # 녹화는 90초 동안 유지(화면 이동 · 뒤로 가기 뒤 이어 쓰기), REC.sweep 이 끝낸다
 
 
 @need('viewer')
@@ -1263,7 +1282,7 @@ def app():
     g('/api/cap/{cid}/compare', cap_compare); g('/api/cap/{cid}/zip', cap_zip); g('/api/cap/{cid}/{n:\\d+}/packets', cap_packets); g('/api/cap/{cid}/{n:\\d+}.pcap', cap_file)
     g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); g('/api/health/progress', health_prog); p('/api/health', health_cancel); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/calls', calls); g('/api/collect', col_list); p('/api/collect', col_post); g('/api/collect/{id}', col_get)
     g('/api/cap/{cid}/{n:\\d+}/tcp', cap_tcp); g('/api/hostkeys', hostkeys); p('/api/hostkeys', hostkeys); p('/api/password', password)
-    g('/api/data', data_get); p('/api/data', data_post); g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); g('/api/devlogin', devlogin); p('/api/devlogin', devlogin); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/state/{id:[0-9a-f]{8}}', st_get); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); p('/api/watch', watch_post); g('/api/logical', logical); g('/api/focus', focus_get); p('/api/focus', focus_put); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
+    g('/api/data', data_get); p('/api/data', data_post); g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); g('/api/devlogin', devlogin); p('/api/devlogin', devlogin); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/rec/on', rec_on); g('/api/rec/space', rec_space); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/state/{id:[0-9a-f]{8}}', st_get); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); p('/api/watch', watch_post); g('/api/logical', logical); g('/api/focus', focus_get); p('/api/focus', focus_put); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
 
 
 if __name__ == '__main__':

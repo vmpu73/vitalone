@@ -38,6 +38,7 @@ class Records:
         """같은 대상의 값이 이어지면 한 기록에 붙인다."""
         t = t or time.time(); k = (kind, obj); o = force or self.on.get(k)
         if not o: return None
+        if not force and time.time() - o.get('seen', time.time()) > 90: self.on.pop(k, None); return None   # 화면을 떠난 지 90초가 지난 녹화는 끝난 것
         o['seen'] = time.time()
         if time.time() > o.get('until', 9e12): self.on.pop(k, None); return None
         if self.tomb.get(k, 0) >= (since or t): return None      # 삭제하기 전에 읽기 시작한 값은 다시 적지 않는다
@@ -53,7 +54,7 @@ class Records:
             return r['id']
 
     def start(self, L, who, keep, note):
-        for kind, obj in L: self.on[(kind, obj)] = {'who': who, 'keep': keep, 'note': note, 'until': time.time() + 4 * 3600, 'seen': time.time()}; self.open.pop((kind, obj), None)
+        for kind, obj in L: self.on[(kind, obj)] = {'who': who, 'keep': keep, 'note': note, 'until': time.time() + 4 * 3600, 'seen': time.time(), 't0': self.on.get((kind, obj), {}).get('t0') or time.time()}; self.open.pop((kind, obj), None)
 
     def stop(self, L):
         with self.lock:
