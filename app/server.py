@@ -1,4 +1,4 @@
-import asyncio, calendar, urllib.parse, datetime, io, ipaddress, json, os, re, secrets, shutil, ssl, subprocess, sys, time, zipfile
+import asyncio, socket, calendar, urllib.parse, datetime, io, ipaddress, json, os, re, secrets, shutil, ssl, subprocess, sys, time, zipfile
 from aiohttp import web, WSMsgType
 sys.path.insert(0, os.path.dirname(__file__))
 from store import Store, ROLES
@@ -606,10 +606,12 @@ async def cap_zip(r):
     d = cap(r); S.audit(r['u']['name'], 'capture.case', id=d['id']); p = os.path.join(C.dir, d['id'], 'case.zip')
     def mk():
         with zipfile.ZipFile(p, 'w', zipfile.ZIP_DEFLATED) as z:
-            z.writestr('capture.json', json.dumps(d, ensure_ascii=False, indent=1)); z.writestr('compare.json', json.dumps(C.compare(d['id']), ensure_ascii=False, indent=1))
-            for n, _ in enumerate(d['points']):
-                if os.path.exists(C.path(d['id'], n)): z.write(C.path(d['id'], n), '%02d.pcap' % n)
-    await off(mk); return web.FileResponse(p, headers={'Content-Disposition': 'attachment; filename="case-%s.zip"' % d['id']})
+            cm = C.compare(d['id']); P_ = d['points']
+            z.writestr('00-points.csv', csv_text(['No', 'Point', 'Filter', 'Packets', 'Missing here (seen at another point)', 'File'], [[n + 1, q.get('name', ''), q.get('expr', ''), (cm.get('pk') or [''] * len(P_))[n], cm['miss'][n] if n < len(cm['miss']) else '', '%02d_%s.pcap' % (n + 1, fname(q.get('name', ''))[:60])] for n, q in enumerate(P_)]))
+            z.writestr('10-comparison.csv', csv_text(['Verdict', 'Reason'], [[cm.get('verdict', ''), cm.get('why', '')]]) + csv_text(['Source', 'Destination', 'Protocol'] + ['%d. packets' % (n + 1) for n in range(len(P_))] + ['%d. missing' % (n + 1) for n in range(len(P_))], [[x['src'], x['dst'], x['proto']] + x['n'] + x['miss'] for x in cm['rows']]))
+            for n, q in enumerate(P_):
+                if os.path.exists(C.path(d['id'], n)): z.write(C.path(d['id'], n), '%02d_%s.pcap' % (n + 1, fname(q.get('name', ''))[:60]))
+    await off(mk); return web.FileResponse(p, headers={'Content-Disposition': "attachment; filename*=UTF-8''%s.zip" % urllib.parse.quote(fname('VitalOne-capture', d.get('name') or '', time.strftime('%Y-%m-%d_%H%M%S', time.localtime(d.get('t', time.time())))))})
 
 
 @need('admin')
@@ -882,13 +884,27 @@ def adet(d):
     except Exception: return d[:160]
 
 
+def myips():
+    """이 어플라이언스의 주소(VitalOne 자신이 장비에 로그인한 기록을 가려내려고)"""
+    o = set()
+    try:
+        for x in socket.getaddrinfo(socket.gethostname(), None): o.add(x[4][0])
+    except OSError: pass
+    for h in [v.c['addr'] for v in (FAB.vcs.values() if FAB else [])][:3]:
+        try:
+            k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); k.connect((h, 443)); o.add(k.getsockname()[0]); k.close()
+        except OSError: pass
+    return {x for x in o if x not in ('127.0.0.1', '::1')}
+
+
 @need('viewer')
 async def changes(r):
     """최근 변경과 알람 — vCenter 이벤트, NSX 설정 변경, NSX 알람, 이 프로그램의 작업을 한 시간축으로 모은다."""
-    f = await ready(); mn = min(1440, max(5, int(r.query.get('min', 60)))); now = time.time(); a = now - mn * 60; out, err = [], []
+    f = await ready(); mn = min(10080, max(5, int(r.query.get('min', 60)))); now = time.time(); a = now - mn * 60; out, err = [], []; own = r.query.get('own') == '1'; me_ = myips(); hid = [0]
     def vc(i, v):
         for e in v.events(a, now + 5):
             x = e['k'].lower(); sev = 'bad' if 'problem' in x or 'error' in e['s'] or 'lost' in x or 'disconnected' in x or 'fail' in x else 'warn' if 'alarm' in x or 'warning' in e['s'] else 'info'
+            if not own and re.search(r'ssh|shell|logged (in|out)|login|logout', e['m'], re.I) and any(ip in e['m'] for ip in me_): hid[0] += 1; continue      # VitalOne 이 장비에 로그인한 기록
             out.append({'t': calendar.timegm(time.strptime(e['t'], '%Y-%m-%dT%H:%M:%S')), 'src': 'vCenter', 'sev': sev, 'kind': 'Alarm' if 'alarm' in x else 'Event' if x.startswith(('esx.', 'com.')) or 'eventex' in x else 'Change', 'obj': e['o'], 'msg': e['m'], 'who': e['u']})
     def nsx():
         for x in f.nsx.get('/policy/api/v1/search/query', params={'query': '_last_modified_time:[%d TO *]' % (a * 1000), 'page_size': 500, 'sort_by': '_last_modified_time', 'sort_ascending': 'false'}).get('results', []):
@@ -900,6 +916,7 @@ async def changes(r):
         for x in f.nsx.all('/api/v1/alarms?after=%d' % (a * 1000)):
             out.append({'t': (x.get('last_reported_time') or x.get('_last_modified_time') or 0) / 1000, 'src': 'NSX', 'sev': 'ok' if x.get('status') == 'RESOLVED' else 'bad' if x.get('severity') in ('CRITICAL', 'HIGH') else 'warn', 'kind': 'Alarm', 'obj': x.get('node_display_name') or x.get('entity_id', ''), 'msg': '%s — %s%s' % (x.get('event_type_display_name') or x.get('event_type'), x.get('summary') or x.get('description', ''), ' (resolved)' if x.get('status') == 'RESOLVED' else ''), 'who': ''})
     def app_():
+        if not own: hid[0] += S.q('select count(*) n from audit where t>? and what!=?', a, 'login')[0]['n']; return
         for x in S.q('select * from audit where t>? order by t desc limit 300', a):
             if x['what'] not in ('login',): out.append({'t': x['t'], 'src': 'VitalOne', 'sev': 'info', 'kind': 'Action', 'obj': '', 'msg': x['what'] + '  ' + adet(x['detail']), 'who': x['who']})
     def go():
@@ -907,7 +924,7 @@ async def changes(r):
         for n, j in [(n, f.pool.submit(fn, *k)) for n, fn, k in js_]:
             try: j.result(90)
             except Exception as e: err.append('%s: %s' % (n, e))
-        out.sort(key=lambda z: -z['t']); return {'rows': out[:5000], 'total': len(out), 'err': err}
+        out.sort(key=lambda z: -z['t']); return {'rows': out[:5000], 'total': len(out), 'err': err, 'hidden': hid[0]}
     return J(await off(go))
 
 

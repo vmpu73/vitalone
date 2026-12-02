@@ -588,7 +588,12 @@ def traceflow(f, q):
     for n, x in enumerate(o, 1):
         k = x.get('resource_type', '').replace('TraceflowObservation', '').replace('Policy', ''); rows.append([n, {'!': 'bad' if 'Dropped' in k else 'ok' if 'Delivered' in k else '', 'v': k}, x.get('transport_node_name'), x.get('component_type'), x.get('component_name', ''), x.get('reason') or x.get('arp_fail_reason') or (('Rule %s' % x['acl_rule_id']) if x.get('acl_rule_id') else '')])
     v = V.T(['Order', 'Result', 'Node', 'Component', 'Name', 'Reason · Rule'], rows, (0,), 'This is a test packet created by NSX, not real traffic')
-    d = [r for r in rows if r[1]['!'] == 'bad']; g = [r for r in rows if r[1]['!'] == 'ok']; v['verdict'] = {'sev': 'bad' if d else 'ok' if g else 'unk', 'msg': 'Dropped at %s, %s %s: %s' % (d[0][2], d[0][3], d[0][4], d[0][5]) if d else 'Delivered to destination' if g else 'Neither delivery nor drop was observed'}
+    d = [r for r in rows if r[1]['!'] == 'bad']; g = [r for r in rows if r[1]['!'] == 'ok']; last = rows[-1] if rows else None
+    vip = B.get('vs') or (B.get('dnat') and t.vsip.get(str(B['dnat']).split('/')[0])); lb = bool(vip)
+    if d: v['verdict'] = {'sev': 'bad', 'msg': 'Dropped at %s, %s %s: %s' % (d[0][2], d[0][3], d[0][4], d[0][5])}
+    elif lb: v['verdict'] = {'sev': 'warn', 'msg': 'Reached the load balancer of VIP %s%s. Traceflow stops there: the load balancer opens its own connection to a pool member, which this test does not follow. To see the rest, capture packets at the pool member.' % (dst, (' (last step %s, %s)' % (last[2], last[3])) if last else '')}
+    elif g: v['verdict'] = {'sev': 'ok', 'msg': 'Delivered to %s%s' % (B.get('vm') or dst, (' on %s' % g[-1][2]) if g[-1][2] else '')}
+    else: v['verdict'] = {'sev': 'unk', 'msg': 'Neither delivery nor drop was observed%s. The packet may have left NSX (for example to a physical router) where Traceflow cannot follow it.' % ((' (last step %s, %s)' % (last[2], last[3])) if last else '')}
     return v
 
 
