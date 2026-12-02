@@ -396,7 +396,7 @@ async def topper(i):
 LIVE = {}      # 대상별 수집기 하나를 여러 화면이 함께 쓴다
 
 
-IVS, WHO, WAKE = {}, {}, {}
+IVS, WHO, WAKE, SINCE = {}, {}, {}, {}
 
 
 def label(x): return '%s / %s / %s' % (x.get('edge_name'), x.get('router'), x['name']) if x['kind'] == 'lif' else '%s.%s' % (x['vm'], x['name']) if x['kind'] == 'vnic' else '%s / %s' % (x['host_name'], x['name']) if x.get('host_name') else x['name']
@@ -448,7 +448,7 @@ async def live(r):
     if first and len(LIVE) >= ff.L['live']: await ws.send_json({'t': time.time(), 'error': 'This size (%s) allows %d live objects at once' % (ff.L['name'], ff.L['live']), 'cost': 0}); await ws.close(); return ws
     WHO[i] = r['u']['name']; LIVE.setdefault(i, set()).add(ws); IVS.setdefault(i, {})[ws] = iv
     if i in WAKE: WAKE[i].set()
-    if first: asyncio.create_task(topper(i) if top else poller(i))
+    if first: SINCE[i] = time.time(); asyncio.create_task(topper(i) if top else poller(i))
     tok = r.cookies.get('nt', ''); t0 = time.time()
     try:
         while not ws.closed:
@@ -698,8 +698,8 @@ async def pk_up(r):
 
 
 LOGMAX, LIVEMAX = 3600, 4 * 3600      # 장비에서 도는 것의 상한(초)
-SDEF = {'banner': '', 'session_h': 8, 'pw_min': 10, 'lock_n': 5, 'lock_min': 5, 'keep': 200, 'keep_days': 30, 'rec_days': 30, 'audit_days': 365, 'cap_secs': 15, 'cap_snap': 256, 'record': 1, 'idle_s': 60, 'live_min': 10}
-SLIM = {'session_h': (1, 24), 'pw_min': (10, 64), 'lock_n': (3, 10), 'lock_min': (1, 60), 'keep': (10, 1000), 'keep_days': (1, 365), 'rec_days': (1, 365), 'audit_days': (30, 1095), 'cap_secs': (1, 300), 'record': (0, 1), 'idle_s': (15, 600), 'live_min': (1, 120)}
+SDEF = {'banner': '', 'session_h': 8, 'pw_min': 10, 'lock_n': 5, 'lock_min': 5, 'keep': 200, 'keep_days': 30, 'rec_days': 30, 'audit_days': 365, 'cap_secs': 15, 'cap_snap': 256, 'record': 1, 'idle_s': 60, 'live_min': 0}
+SLIM = {'session_h': (1, 24), 'pw_min': (10, 64), 'lock_n': (3, 10), 'lock_min': (1, 60), 'keep': (10, 1000), 'keep_days': (1, 365), 'rec_days': (1, 365), 'audit_days': (30, 1095), 'cap_secs': (1, 300), 'record': (0, 1), 'idle_s': (15, 600), 'live_min': (0, 1440)}
 
 
 def sett(): return dict(SDEF, **(S.get('settings') or {}))
@@ -965,7 +965,7 @@ async def policy(r):
 
 
 @need('viewer')
-async def conn(r): return J(dict(STAT, open=FAB.opened() if FAB else 0, live=len(LIVE), cap=len(C.run), sync=SY['run'], rec=len(REC.open), full=REC.full, t=(FAB.tree_ or {}).get('t') if FAB else None))
+async def conn(r): return J(dict(STAT, open=FAB.opened() if FAB else 0, live=len(LIVE), cap=len(C.run), col=len(COL.run), sync=SY['run'], rec=len(REC.on), full=REC.full, t=(FAB.tree_ or {}).get('t') if FAB else None))
 
 
 def prune_all():
@@ -1214,9 +1214,10 @@ async def col_get(r):
 async def halt_all():
     """장비에서 도는 것을 모두 멈춘다: 실시간 화면, 캡처, esxtop, 열린 연결."""
     n = {'live': len(LIVE), 'captures': len(C.run)}
+    REC.stop(list(REC.on.keys()))
     for L in list(LIVE.values()):
         for w in list(L):
-            try: await w.close()
+            try: await w.send_json({'t': time.time(), 'stopped': 'Stopped in Running Tasks (Stop all)'}); await w.close()
             except Exception: pass
     for d in C.run.values(): d['stop'] = True
     COL.stop(skip=1)
@@ -1246,9 +1247,10 @@ def act_state():
     conns = [{'dev': nm.get(ip, ip), 'ip': ip, 'kind': KN.get(k, k), 'idle': round(now - s.last), 'busy': s.busy} for (k, ip), s in list(f.conns.items()) if s.t and s.t.is_active()] if f else []
     if f and f.central and f.central.t and f.central.t.is_active(): conns.append({'dev': 'NSX Manager', 'ip': f.central.host, 'kind': 'Central CLI', 'idle': round(now - f.central.last), 'busy': f.central.busy})
     if f: conns += [{'dev': v.c.get('name') or v.c['addr'], 'ip': v.c['addr'], 'kind': 'vCenter API', 'idle': round(now - v.last), 'busy': v.busy} for v in f.vcs.values() if v.s]
-    live = [{'name': (f.idx.get(i.split(':', 1)[-1] if i.startswith('top:') else i) or {}).get('name', i) if f else i, 'kind': 'esxtop' if i.startswith('top:') else 'Live values', 'viewers': len(w), 'who': WHO.get(i, '')} for i, w in LIVE.items()]
-    live += [{'name': ', '.join(o['name'] for o in d['objs']), 'kind': 'Timed collection', 'viewers': 1, 'who': d['who']} for d in list(COL.run.values())]
-    caps = [{'id': d['id'], 'who': d['who'], 'points': len(d['points']), 'left': max(0, round(d['t'] + d['secs'] - now))} for d in C.run.values()]
+    def nm_(i): x = f.idx.get(i[4:] if i.startswith('top:') else i) if f else None; return (label(x) if x and x.get('kind') in ('lif', 'vnic') else (x or {}).get('name')) or i
+    live = [{'id': 'live:' + i, 'name': nm_(i), 'kind': 'esxtop' if i.startswith('top:') else 'Live values', 'viewers': len(w), 'who': WHO.get(i, ''), 'since': SINCE.get(i), 'rec': (('top', i[4:]) if i.startswith('top:') else ('live', i)) in REC.on} for i, w in LIVE.items()]
+    live += [{'id': 'col:' + d['id'], 'name': ', '.join(o['name'] for o in d['objs']), 'kind': 'Timed collection', 'viewers': 0, 'who': d['who'], 'since': d['t'], 'rec': True} for d in list(COL.run.values())]
+    caps = [{'id': d['id'], 'who': d['who'], 'points': len(d['points']), 'left': max(0, round(d['t'] + d['secs'] - now)), 'since': d['t']} for d in C.run.values()]
     jobs = [dict(j, name=nm.get(j['dev'], j['dev'])) for j in JOBS.rows()]
     spans = [{'dev': nm.get(x['edge'], x['edge']), 'sid': x['sid']} for x in S.q('select * from span')]
     return {'conns': conns, 'live': live, 'caps': caps, 'jobs': jobs, 'spans': spans, 'sync': SY['run'], 'idle_s': sett()['idle_s'], 'live_min': sett()['live_min']}
@@ -1262,6 +1264,18 @@ async def act_get(r): return J(act_state())
 async def act_post(r):
     b = await r.json(); f = fab(); rep = {}
     if b.get('action') == 'stop': rep['stopped'] = await halt_all()
+    elif b.get('action') == 'stop_sel':                       # 고른 것만 멈춘다: 실시간 읽기(녹화 포함) · 기간 수집 · 캡처
+        n = 0
+        for k in [str(z) for z in (b.get('ids') or [])][:200]:
+            if k.startswith('live:'):
+                i = k[5:]; await off(REC.stop, [('top', i[4:]) if i.startswith('top:') else ('live', i)])
+                for w in list(LIVE.get(i, ())):
+                    try: await w.send_json({'t': time.time(), 'stopped': 'Stopped in Running Tasks by %s' % r['u']['name']}); await w.close()
+                    except Exception: pass
+                n += 1
+            elif k.startswith('col:'): COL.stop(k[4:]); n += 1
+            elif k.startswith('cap:') and k[4:] in C.run: C.run[k[4:]]['stop'] = True; n += 1
+        S.audit(r['u']['name'], 'activity.stop', n=n); return J({'stopped': n, 'state': act_state()})
     elif b.get('action') != 'verify': raise ValueError('Unknown action')
     def chk():
         out = JOBS.sweep(); devs = []

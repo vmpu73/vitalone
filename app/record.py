@@ -54,7 +54,7 @@ class Records:
             return r['id']
 
     def start(self, L, who, keep, note):
-        for kind, obj in L: self.on[(kind, obj)] = {'who': who, 'keep': keep, 'note': note, 'until': time.time() + 4 * 3600, 'seen': time.time(), 't0': self.on.get((kind, obj), {}).get('t0') or time.time()}; self.open.pop((kind, obj), None)
+        for kind, obj in L: self.on[(kind, obj)] = {'who': who, 'keep': keep, 'note': note, 'until': time.time() + 24 * 3600, 'seen': time.time(), 't0': self.on.get((kind, obj), {}).get('t0') or time.time()}; self.open.pop((kind, obj), None)
 
     def stop(self, L):
         with self.lock:
