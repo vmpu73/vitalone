@@ -126,3 +126,4 @@ nav h6{margin:8px 16px 4px;font-size:13px;font-weight:700;color:var(--fg)}nav se
 
 .tft{align-items:center;gap:8px;flex-wrap:nowrap}.tft .pgr{flex:none}.dlg .tdl{display:none}
 .ttc{min-width:0}.ttc .pur{margin:2px 0 0;color:var(--mut);font-size:13.5px;max-width:980px}
+.colo{border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin:0 0 8px;width:100%}.chips:has(.colo){display:block}
