@@ -138,3 +138,4 @@ header .tabsx{overflow-x:auto;scrollbar-width:none;flex:0 1 auto;min-width:0}hea
 .osh{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.osh .card{margin:0;text-align:left;display:flex;flex-direction:column;gap:4px;cursor:pointer}.osh .card:hover{border-color:var(--ac)}
 .osum{display:flex;flex-wrap:wrap;gap:10px 28px;margin:10px 0 14px;padding:10px 14px;border:1px solid var(--line);border-radius:6px;background:var(--card)}.osum div{display:flex;flex-direction:column;gap:2px}.osum span{font-size:12px;color:var(--mut)}.osum b{font-weight:600}
 @media(max-width:1360px){header .fcb{display:none}}
+.card h2 .cdl,.card h2 .pin{font-size:12.5px;font-weight:500;text-decoration:none;padding:0 2px;min-height:0;border:0;background:none;color:var(--ac)}.card h2 .cdl:hover,.card h2 .pin:hover{text-decoration:underline}
