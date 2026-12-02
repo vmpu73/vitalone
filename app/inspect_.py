@@ -151,6 +151,10 @@ VIEWS = {
 }
 
 
+import vmview as _vm
+VIEWS['vm'] = _vm.VIEWS
+
+
 def view(f, x, key):
     for k, t, fn in VIEWS.get(x['kind'], []):
         if k == key: return fn(f, x)
