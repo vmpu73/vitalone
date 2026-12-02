@@ -1395,7 +1395,7 @@ async def act_post(r):
                 for w in list(LIVE.get(i, ())):
                     try: await w.send_json({'t': time.time(), 'stopped': 'Stopped in Running Tasks by %s' % r['u']['name']}); await w.close()
                     except Exception: pass
-                n += 1
+                LIVE.pop(i, None); WAKE.get(i) and WAKE[i].set(); n += 1
             elif k.startswith('col:'): COL.stop(k[4:]); n += 1
             elif k.startswith('cap:') and k[4:] in C.run: C.run[k[4:]]['stop'] = True; n += 1
         S.audit(r['u']['name'], 'activity.stop', n=n); return J({'stopped': n, 'state': act_state()})

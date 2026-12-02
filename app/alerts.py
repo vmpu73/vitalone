@@ -26,7 +26,17 @@ class Alerts:
 
     def enable(self, i, on): self.s.q('update arule set enabled=? where id=?', 1 if on else 0, i); self.st.pop(i, None); self._r = None
 
-    def active(self, stale=120): return {i: z for i, z in self.st.items() if z.get('on') and time.time() - z.get('t', 0) < stale}
+    def active(self, stale=120):
+        self.sweep(stale); return {i: z for i, z in self.st.items() if z.get('on')}
+
+    def sweep(self, stale=120):
+        """켜진 알림의 개체를 더 읽지 않으면(실시간 화면 · 보드 · 수집이 끝남) 한 번 기록하고 끈다"""
+        now = time.time(); R = {r['id']: r for r in self.rules()}
+        for i, z in list(self.st.items()):
+            if z.get('on') and now - z.get('t', 0) >= stale:
+                z['on'], z['since'] = False, None
+                r = R.get(i)
+                if r: self._event(r, now, z.get('v') if isinstance(z.get('v'), (int, float)) else 0, 'unread')
 
     def now(self, i, stale=120):
         z = self.st.get(i) or {}
@@ -63,7 +73,8 @@ class Alerts:
     @staticmethod
     def text(r, t, v, state):
         when = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)); z = time.strftime('%z')
-        head = 'ALERT' if state == 'fired' else 'CLEARED'
+        head = {'fired': 'ALERT', 'cleared': 'CLEARED', 'unread': 'NO LONGER READ'}.get(state, state.upper())
+        if state == 'unread': return '%s %s · %s %s %s (last value %s). Nobody is reading this object any more, so the condition is no longer checked. %s UTC%s:%s' % (head, r['name'], r['metric'], r['op'], r['val'], round(v, 3), when, z[:3], z[3:])
         return '%s %s · %s %s %s (now %s) at %s UTC%s:%s%s' % (head, r['name'], r['metric'], r['op'], r['val'], round(v, 3), when, z[:3], z[3:], (', held for %d s' % r['hold']) if state == 'fired' and r['hold'] else '')
 
     # ── 발송
@@ -84,7 +95,7 @@ class Alerts:
         y = c.get('syslog') or {}
         if y.get('host'):
             try:
-                pri = '<%d>' % (8 * 16 + (2 if state == 'fired' else 5 if state == 'cleared' else 6))
+                pri = '<%d>' % (8 * 16 + (2 if state == 'fired' else 5 if state in ('cleared', 'unread') else 6))
                 msg = '%s1 %s %s VitalOne - alert - %s' % (pri, time.strftime('%Y-%m-%dT%H:%M:%S%z'), socket.gethostname(), text)
                 port = int(y.get('port') or 514)
                 if y.get('proto') == 'tcp':
