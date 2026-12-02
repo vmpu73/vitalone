@@ -478,7 +478,15 @@ LIVE = {}      # 대상별 수집기 하나를 여러 화면이 함께 쓴다
 IVS, WHO, WAKE, SINCE = {}, {}, {}, {}
 
 
-def label(x): return '%s / %s / %s' % (x.get('edge_name'), x.get('router'), x['name']) if x['kind'] == 'lif' else '%s.%s' % (x['vm'], x['name']) if x['kind'] == 'vnic' else '%s / %s' % (x['host_name'], x['name']) if x.get('host_name') else x['name']
+def label(x):
+    """기록 · 수집 · 알림에 쓰는 개체 이름: 같은 이름이 여럿이어도 구분되게 소속(Edge · 호스트 · VM)을 붙인다"""
+    if x['kind'] == 'lif': return '%s / %s / %s' % (x.get('edge_name'), x.get('router'), x['name'])
+    if x['kind'] == 'vnic': return '%s.%s' % (x['vm'], x['name'])
+    if x.get('host_name'): return '%s / %s' % (x['host_name'], x['name'])
+    if x['kind'] in ('lb', 'sr', 'pport') and x.get('edge'):
+        f = FAB; e = next((z for z in (f.tree_ or {}).get('edges', []) if z.get('ip') == x['edge']), None) if f else None
+        if e: return '%s / %s' % (e['name'], x['name'])
+    return x['name']
 
 
 async def poller(i):
