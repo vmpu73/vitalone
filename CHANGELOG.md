@@ -5,6 +5,10 @@
 - NUMA: 원인별 분당 이동(지역성 · 부하), Wide VM, 노드별 vCPU:코어 비율, 하이퍼스레딩, 전원 정책, SNC/NPS, 노드별 메모리 균형, 노드 간 지연, VM의 NUMA · CPU 고정 설정, Edge VM과 업링크의 노드 불일치 판정
 - 패킷 필터 238개(103개 추가): vSphere · NSX 인프라 포트, Kubernetes, IPv6, 관리 · 감시, TLS 경고 종류, DNS 잘림 · 거부, NTP Stratum 16, Kerberos 시각 차이, RADIUS 거부, SMB · NFS · iSCSI · DB 오류, HTTP 401 · 403 · 429, HTTP/2 · gRPC 오류 등. 어플라이언스 tshark 4.2에서 문법 확인
 - 끌어다 놓기: Health Check에 NSX Manager를 놓으면 NSX 점검을 켜고, Datastore는 vCenter 점검을 켬. 포트 · VM은 소속 Edge · 호스트를 추가하고 결과를 안내. 놓는 자리 4곳 x 객체 종류 전체 시험
+- 장비 로그인: 화면에서 입력한 Edge · 호스트 root 로그인을 암호화해 30일 보관(재시작 뒤에도 유지). 관리 › 통합 › Credentials의 Logins entered on screens에서 확인 · 일괄 삭제(Forget all)
+- 브라우저 뒤로 가기 · 앞으로 가기로 이전 화면 이동. 다른 화면으로 넘어가던 상세 보기, Traceflow, 호스트 NUMA를 지금 화면 위 창에서 열고 창마다 Refresh 제공
+- 경로 진단: 맨 위에 요약(Problems found, Warnings, No problem found in what was checked)과 구간별 결과. ESX root 로그인 뒤 진단을 다시 실행
+- NUMA 노드가 1개인 호스트도 판정, 같은 로그인 버튼이 두 번 나오던 문제와 Edge 상태 이유 표시 수정
 - 목록 기본 표시, 장비 호출 진행 표시, 지점별 캡처 필터, 지우기 메뉴, 빈 캡처 처리(1.3.0 이후 반영분 포함)
 
 ## 1.3.0 (2026-12-01)
