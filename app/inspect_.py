@@ -107,7 +107,23 @@ def lb_hc(f, x):
         m = re.match(r'\w+\s+\S+\s+(\w+)\s+(\S+:\d+)\s+(up|down|\w+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\w{3} +\d+ \S+)\s+(\w{3} +\d+ \S+)\s*(.*)', l)
         if m: rows.append([m.group(2), m.group(1), up(m.group(3)), m.group(4), m.group(5), m.group(7), m.group(8), m.group(9).strip()])
     return T(['Member', 'Check', 'State', 'Success count', 'Fail count', 'Checked at (UTC)', 'State change (UTC)', 'Reason · response code'], rows, (3, 4))
-def lb_ses(f, x): return R(f.cli(x['edge'], 'get load-balancer %s session-tables' % x['lb'], timeout=90), 'Sessions the LB is handling now (C=Client, V=VIP, S=SNAT, D=Server)')
+def lb_ses(f, x):
+    """LB가 지금 처리 중인 세션: 클라이언트 → VIP → (SNAT) → 서버"""
+    o = f.cli(x['edge'], 'get load-balancer %s session-tables' % x['lb'], timeout=90); L = o.splitlines()
+    h = next((i for i, l in enumerate(L) if l.split()[:2] == ['TABLE', 'ID']), None)
+    if h is None: return R(o, 'Sessions the LB is handling now')
+    k = L[h].split(); rows = []
+    for l in L[h + 1:]:
+        v = l.split()
+        if len(v) < len(k): continue
+        d = dict(zip(k, v)); ap = lambda a, p: '%s:%s' % (d.get(a, ''), d.get(p, '')) if d.get(a) not in (None, '', '-') else ''
+        rows.append([d.get('TABLE', ''), d.get('PROTO', ''), ap('CADDR', 'CPORT'), ap('VADDR', 'VPORT'), ap('SADDR', 'SPORT'), ap('DADDR', 'DPORT')])
+    by = {}
+    for r_ in rows: by[r_[5].rsplit(':', 1)[0]] = by.get(r_[5].rsplit(':', 1)[0], 0) + 1
+    per = ', '.join('%s %d' % (a or 'not yet sent to a server', n) for a, n in sorted(by.items(), key=lambda z: -z[1])[:8])
+    return T(['Table', 'Protocol', 'Client', 'VIP', 'SNAT (source the server sees)', 'Server'], rows, (),
+             'Sessions this LB is handling now: %d. %s Read from the Edge where the LB is active (get load-balancer session-tables).' % (len(rows), ('By server: ' + per + '.') if rows else 'No session at the moment the table was read.'))
+
 def lb_err(f, x): return R(f.ssh('edge', x['edge']).run('get load-balancer %s error-log' % x['lb'], timeout=60)[-20000:])
 def lb_persist(f, x): return R(f.cli(x['edge'], 'get load-balancer %s persistence-tables' % x['lb'], timeout=60))
 

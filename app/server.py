@@ -220,16 +220,25 @@ async def met_export(r):
 
 @need('viewer')
 async def rec_zip(r):
-    """선택한 기록을 원본 그대로 묶는다."""
+    """선택한 기록을 분석용 CSV로 묶는다: 기록마다 시계열 표 하나(첫 열 시간, 항목마다 열) + 목록.csv"""
     ids = r.query.get('ids', '').split(',')[:300]; fd, p = tempfile.mkstemp(dir=REC.dir, suffix='.zip'); os.close(fd)
     def go():
-        REC.sweep(True)
-        with zipfile.ZipFile(p, 'w', zipfile.ZIP_STORED) as z:
+        from record import flat
+        REC.sweep(True); e = lambda v: '"' + str(v).replace('"', '""') + '"'; ts = lambda t: time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)) if t else ''
+        tz = time.strftime('%z'); tz = 'UTC%s:%s' % (tz[:3], tz[3:]); idx, used = [], set()
+        with zipfile.ZipFile(p, 'w', zipfile.ZIP_DEFLATED) as z:
             for i in ids:
                 m = S.q('select * from rec where id=?', i)
-                if m and os.path.exists(REC.path(i)): z.writestr(i + '.json', json.dumps(m[0], ensure_ascii=False, indent=1)); z.write(REC.path(i), i + '.jsonl.gz')
+                if not m or not os.path.exists(REC.path(i)): continue
+                m = m[0]; R = [(t, flat(m['kind'], d)) for t, d in REC.rows(i)]; c = []; [c.append(q) for _, d in R for q in d if q not in c]
+                base = re.sub(r'[\\/:*?"<>|\s]+', '_', '%s_%s_%s' % (m['note'] or m['kind'], m['name'], time.strftime('%Y-%m-%d_%H%M', time.localtime(m['t0']))))[:120].strip('_'); fn = base + '.csv'; k = 2
+                while fn in used: fn = '%s_%d.csv' % (base, k); k += 1
+                used.add(fn)
+                z.writestr(fn, '\ufeff' + '\r\n'.join([','.join(['"Time (%s)"' % tz] + [e(q) for q in c])] + [','.join([e(ts(t))] + [str(d[q]) if isinstance(d.get(q), (int, float)) else e(d.get(q, '')) for q in c]) for t, d in R]) + '\r\n')
+                idx.append([fn, m['note'], m['name'], m['kind'], ts(m['t0']), ts(m['t1']), m['n'], ts(m['exp']) if m['exp'] else '', m['who']])
+            z.writestr('index.csv', '\ufeff' + '\r\n'.join(','.join(e(v) for v in x) for x in [['File', 'Recording', 'Object', 'Type', 'Start (%s)' % tz, 'End', 'Samples', 'Kept until', 'By']] + idx) + '\r\n')
     try:
-        await off(go); S.audit(r['u']['name'], 'record.zip', n=len(ids)); w = web.StreamResponse(headers={'Content-Disposition': 'attachment; filename="records-%s.zip"' % time.strftime('%Y%m%d-%H%M%S'), 'Content-Type': 'application/zip', 'Content-Length': str(os.path.getsize(p))}); await w.prepare(r)
+        await off(go); S.audit(r['u']['name'], 'record.zip', n=len(ids)); w = web.StreamResponse(headers={'Content-Disposition': 'attachment; filename="VitalOne-recordings-%s.zip"' % time.strftime('%Y%m%d-%H%M%S'), 'Content-Type': 'application/zip', 'Content-Length': str(os.path.getsize(p))}); await w.prepare(r)
         with open(p, 'rb') as h:
             while True:
                 b = h.read(1 << 18)
