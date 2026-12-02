@@ -42,6 +42,9 @@ def bounded(kind, cmd, n):
     return cmd
 
 
+KEEP_LOGIN = 30 * 86400      # 화면에서 한 장비 로그인을 유지하는 기간
+
+
 class SSH:
     """장비 하나에 연결 하나를 유지하고 채널만 새로 연다."""
     def __init__(self, store, host, user, pw):
@@ -193,7 +196,9 @@ class Fabric:
         self.cache = __import__('os').path.join(store.root, 'tree.json')
         self.snap, self.topo_, self.raw = {}, (0, None), None
         self.stat, self.via, self.vc, self.vcinv, self.central = {}, {}, {}, {}, None
-        self.mem, self.ovc, self.hlocks, self.lazy = {}, (0, None), collections.defaultdict(threading.Lock), False      # mem: 실행할 때 받은 암호(디스크에 쓰지 않는다)
+        self.mem, self.ovc, self.hlocks, self.lazy = {}, (0, None), collections.defaultdict(threading.Lock), False      # mem: 화면에서 로그인한 암호. 암호화해 저장하고 30일 뒤 지운다(재시작해도 유지)
+        try: self.mem = {tuple(k.split('|', 1)): tuple(v) for k, v in (store.get('devlogin') or {}).items() if v[2] > time.time()}
+        except Exception: self.mem = {}
         self.vcs = {v['id']: VC(v) for v in c.get('vcenters') or [] if not v.get('off')}
 
     def ssh(self, kind, ip):
@@ -212,7 +217,7 @@ class Fabric:
             return self.conns[(kind, ip)]
 
     def can(self, kind, ip):
-        """이 장비에 로그인할 암호가 있는가: 저장한 것, 장비별 암호, 화면에서 로그인한 것(8시간)"""
+        """이 장비에 로그인할 암호가 있는가: 저장한 것, 장비별 암호, 화면에서 로그인한 것(30일)"""
         m = self.mem.get((kind, ip)) or self.mem.get((kind, '*'))
         return bool(m and m[2] > time.time() or self.c.get({'edgeroot': 'edge_root_pw', 'host': 'host_pw'}[kind]) or any(l.split(None, 2)[:2] == [kind, ip] for l in (self.c.get('overrides') or '').splitlines()))
 
@@ -235,12 +240,22 @@ class Fabric:
             except RuntimeError: n = next((z['name'] for z in self.idx.values() if z['kind'] in ('edge', 'host') and z['ip'] == ip), ip); o[(k, ip)] = {'kind': k, 'ip': ip, 'name': n}
         return list(o.values())
 
+    def save_mem(self):
+        now = time.time(); self.mem = {k: v for k, v in self.mem.items() if v[2] > now}
+        self.store.put('devlogin', {'%s|%s' % k: list(v) for k, v in self.mem.items()})
+
+    def forget(self):
+        with self.lock:
+            n = len(self.mem); self.mem = {}; self.save_mem()
+            for k in list(self.conns): self.conns.pop(k).close()
+        return n
+
     def unlock(self, kind, ip, user, pw):
-        """실행할 때 받은 암호로 로그인해 보고, 되면 8시간 동안 메모리에만 둔다."""
+        """화면에서 받은 암호로 로그인해 보고, 되면 30일 동안 암호화해 저장한다(어플라이언스를 다시 시작해도 유지)."""
         if not ip: raise ValueError('Select a device')
         SSHT = SSH(self.store, ip, user, pw); SSHT.transport(); SSHT.close()
         with self.lock:
-            self.mem[(kind, ip)] = (user, pw, time.time() + 8 * 3600)
+            self.mem[(kind, ip)] = (user, pw, time.time() + KEEP_LOGIN); self.save_mem()
             for k in [k for k in self.conns if k[1] == ip and k[0].replace('edge2', 'edge') == kind]: self.conns.pop(k).close()
         if kind == 'edge':
             self.via.pop(ip, None); x = next((x for x in self.idx.values() if x['kind'] == 'edge' and x['ip'] == ip), None)
@@ -341,6 +356,9 @@ class Fabric:
             idx[x['id']] = x
             for y in x.get('children', []): walk(y)
         for x in self.tree_['mgr'] + self.tree_['edges'] + self.tree_['hosts']: walk(x)
+        for x in self.tree_['hosts']:      # 저장한 트리가 '로그인 필요'였어도 지금 로그인이 있으면 다시 읽을 수 있게
+            if str(x.get('nossh', '')).startswith('ESX root login required') and self.can('host', x.get('ip')): x.pop('nossh', None); x['lazy'] = True
+            elif not x.get('nonsx') and not x.get('nossh') and not x.get('error') and x.get('ip') and not self.can('host', x['ip']): x['nossh'] = 'ESX root login required (%s)' % x['ip']; x['via'] = 'vc'; x.pop('lazy', None)
         self.idx = idx
         if d.get('raw'):
             import diag

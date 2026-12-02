@@ -60,9 +60,8 @@ def host_view(p, prev=None, dt=0, edges=()):
     """prev: 앞 조회의 VM별 이동 누적값, dt: 그 뒤 지난 초. 있으면 분당 이동 횟수를 낸다. edges: Edge VM 이름"""
     S, one = [], p['n'] <= 1; cpn = p['co'] // max(1, p['n']) if p['co'] else 0
     S.append({'title': 'Topology', 'cols': ['NUMA nodes', 'CPU packages', 'Cores', 'Threads', 'Cores per node', 'Hyperthreading', 'Power policy'], 'rows': [[p['n'], p['pk'], p['co'], p['th'], cpn or '', p.get('ht', ''), p.get('pw', '')]], 'num': [0, 1, 2, 3, 4],
-              'note': 'This host has one NUMA node, so all memory and devices are local. There is nothing to place.' if one else 'Cores per node is the largest VM (in vCPUs) that fits in one node without spanning.'})
-    if one: return {'sections': S, 'find': []}
-    F, N = [], p['nodes']; lo = [x['load'] for x in N]
+              'note': 'This host has one NUMA node, so all memory and devices are local and node-to-node items do not apply. Scheduler settings, power policy, vNUMA layout and manual VM settings below still apply.' if one else 'Cores per node is the largest VM (in vCPUs) that fits in one node without spanning.'})
+    F, N = [], ([] if one else p['nodes']); lo = [x['load'] for x in N]
     if p['pk'] and p['n'] > p['pk']: F.append(('info', 'Each CPU package is split into %d NUMA nodes (Intel Sub-NUMA Clustering or AMD NPS in the BIOS). Nodes are smaller, so VMs above %d vCPUs span nodes' % (p['n'] // p['pk'], cpn)))
     if p.get('pw') and 'High' not in p['pw']: F.append(('info', 'Power policy is %s. The CPU lowers its clock when idle, which adds latency for latency-sensitive VMs such as NSX Edge. For those hosts use High performance (and OS Controlled in the BIOS)' % p['pw']))
     if N:
@@ -99,7 +98,8 @@ def host_view(p, prev=None, dt=0, edges=()):
         R.append([v['name'], ', '.join(map(str, sorted(set(v['home'])))), v['w'], len(v['home']), 'Yes' if wide else '', pc, gb(v['rem']), cum if cum is not None else '', ', '.join('%d: %.0f%%' % z for z in nd),
                   '' if lr is None else lr, '' if ldr is None else ldr, v['lmig'] + v.get('lswap', 0), v.get('load', 0) + v.get('bal', 0), st, why])
     R.sort(key=lambda r: (r[13]['!'] == 'ok', r[5]))
-    S.append({'title': 'VMs', 'cols': ['VM', 'Home node', 'vCPUs', 'NUMA clients', 'Wide', 'Local now %', 'Remote GB', 'Local since power-on %', 'CPU time per node', 'Locality moves/min', 'Load moves/min', 'Locality moves', 'Load moves', 'Result', 'Why'], 'rows': R, 'num': [2, 3, 5, 6, 7, 9, 10, 11, 12],
+    if one and not R: S.append({'title': 'VMs', 'cols': ['Item'], 'rows': [['ESX does not track NUMA clients on a host with one NUMA node, so per-VM locality and moves are not available here.']], 'num': [], 'note': ''})
+    else: S.append({'title': 'VMs', 'cols': ['VM', 'Home node', 'vCPUs', 'NUMA clients', 'Wide', 'Local now %', 'Remote GB', 'Local since power-on %', 'CPU time per node', 'Locality moves/min', 'Load moves/min', 'Locality moves', 'Load moves', 'Result', 'Why'], 'rows': R, 'num': [2, 3, 5, 6, 7, 9, 10, 11, 12],
               'note': 'Local now is the share of memory on the node where the VM runs; below 80% adds latency. Wide: the VM has more vCPUs than one node has cores, so ESX splits it. Locality moves bring VMs that talk to each other onto one node; load moves spread busy nodes. ' + ('Moves per minute are measured over the last %d seconds.' % dt if rate else 'Select Refresh after 20 seconds or more to see moves per minute.')})
     M = []
     for name, d in sorted((p.get('vx') or {}).items()):

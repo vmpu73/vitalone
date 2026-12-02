@@ -409,7 +409,7 @@ def diagnose(f, q):
     def endpoint(X, who, e):
         if not X.get('vm'): return
         if X.get('power') != 'VM_RUNNING': add('bad', who, 'VM %s power state %s' % (X['vm'], X.get('power')))
-        else: add('ok', who, 'VM %s: %s, segment %s' % (X['vm'], X.get('host'), X.get('seg', '(not an NSX segment)')), X.get('vnic', ''))
+        else: add('ok', who, 'Found VM %s, powered on, on host %s, connected to segment %s' % (X['vm'], X.get('host'), X.get('seg', '(not an NSX segment)')), X.get('vnic', ''))
         if X.get('vnic'):
             x = f.idx[X['vnic']]
             if X['filter']:
@@ -422,7 +422,9 @@ def diagnose(f, q):
                 try:
                     o = f.ssh('host', x['host']).run('vsipioctl getfilterstat -f %s' % x['filter']); a = [int(z) for z in re.search(r'v4 drop:\s*(\d+)\s+(\d+)', o).groups()]; time.sleep(2)
                     b = [int(z) for z in re.search(r'v4 drop:\s*(\d+)\s+(\d+)', f.ssh('host', x['host']).run('vsipioctl getfilterstat -f %s' % x['filter'])).groups()]; d = sum(b) - sum(a)
-                    add('warn' if d else 'ok', who + ' DFW', 'DFW drops in the last 2 s: %d packets (total Rx %d, Tx %d)' % (d, b[0], b[1]), x['id'], 'rules')
+                    if d: add('warn', who + ' DFW', 'DFW dropped %d packets on this vNIC during the 2-second check. Traffic is being blocked now. Select View to see the rules applied to this vNIC' % d, x['id'], 'rules')
+                    elif sum(b): add('info', who + ' DFW', 'No DFW drop during the 2-second check. Earlier, DFW dropped %d packets on this vNIC (counter Rx %d, Tx %d, since the filter was created). It is not known which traffic was dropped or when. Select View to see the rules' % (sum(b), b[0], b[1]), x['id'], 'rules')
+                    else: add('ok', who + ' DFW', 'DFW has dropped no packet on this vNIC (2-second check and total counter are 0)', x['id'], 'rules')
                 except Exception as ex: add('unk', who + ' DFW', str(ex))
     T0 = t.t0of(A.get('gw')) or t.t0of(B0.get('gw')) or t.t0of(B0.get('nat_gw')) or next((t.t0of((next((s for s in t.lbs if s['path'] == v.get('lb_service_path')), {})).get('connectivity_path', '')) for v in B0.get('vs', [])), '')
     if not T0 and len(t.t0) == 1: T0 = t.t0[0]['path']
