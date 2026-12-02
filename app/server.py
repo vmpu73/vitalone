@@ -1411,6 +1411,7 @@ async def act_post(r):
 
 
 async def down(app):
+    await off(COL.suspend_all)
     try: await asyncio.wait_for(halt_all(), 40)
     except Exception: pass
     await off(REC.sweep, True)

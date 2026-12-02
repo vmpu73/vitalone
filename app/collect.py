@@ -37,7 +37,7 @@ class Collect:
         for d in self.resume:
             xs = [f.idx[o['id']] for o in d.get('objs', []) if o['id'] in f.idx]
             if not xs: self.s.q("update coll set state='interrupted' where id=?", d['id']); continue
-            d.update(dur=int(d['t'] + d['dur'] - time.time()), state='running', note='Continued after the appliance restarted', _stop=threading.Event(), _resume=1); d.setdefault('err', {}); d.setdefault('last', {}); d.setdefault('states', [])
+            d.update(state='running', note='Continued after the appliance restarted', _stop=threading.Event(), _resume=1, _rem=int(d['t'] + d['dur'] - time.time())); d.setdefault('err', {}); d.setdefault('last', {}); d.setdefault('states', [])
             with self.lock: self.run[d['id']] = d
             threading.Thread(target=self._go, args=(d, xs), daemon=True).start()
         self.resume = []
@@ -96,7 +96,7 @@ class Collect:
             except Exception as e: bad[x['id']] = bad.get(x['id'], 0) + 1; return x, time.time(), None, str(e) or type(e).__name__
         try:
             if 'state' in d['items'] and not d.get('_resume'): self._state(d, xs, 'start')
-            end = d['t1'] = time.time() + d['dur']      # 기간은 시작 상태를 읽은 다음부터 잰다
+            end = d['t1'] = time.time() + (d.pop('_rem', None) or d['dur'])      # 기간은 시작 상태를 읽은 다음부터 잰다
             ns = time.time() + d['sv'] if d['sv'] else 9e12; nx = time.time()
             with gzip.open(self.p(d['id'], 'live.jsonl.gz'), 'at') as h, cf.ThreadPoolExecutor(4) as p:
                 while time.time() < end and not stop.is_set():
@@ -127,6 +127,8 @@ class Collect:
                         with gzip.open(self.p(d['id'], 'log-%s.txt.gz' % re.sub(r'[^\w.-]', '_', x['name'])), 'wt') as h: h.write(self._log(f.ssh(k, x['ip']).run('tail -n 20000 %s' % path, timeout=60), d['t']))
                         d['calls'] += 1
                     except Exception as e: d['err'][x['name'] + ' log'] = str(e)
+            if d.get('_suspend'):      # 어플라이언스가 꺼지는 중: 끝내지 않고 남겨 두었다가 다시 켜지면 이어 간다
+                self.s.q('update coll set doc=? where id=?', json.dumps(self.pub(d)), d['id']); self.run.pop(d['id'], None); return
             d['state'] = 'stopped' if stop.is_set() else 'done'
         except Exception as e: d['state'], d['note'] = 'failed', str(e) or type(e).__name__
         d['end'] = time.time(); d['stage'] = d['now'] = ''; self.s.q('update coll set state=?, doc=? where id=?', d['state'], json.dumps(self.pub(d)), d['id']); self.run.pop(d['id'], None); self.s.audit(d['who'], 'collect.end', id=d['id'], state=d['state'], samples=d['n'])
@@ -138,6 +140,15 @@ class Collect:
             m = re.match(r'(?:<\d+>\d\s+)?(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)', l)
             if m and m.group(1) >= a: o.append(l)
         return '\n'.join(o[-20000:])
+
+    def suspend_all(self):
+        """종료 직전: 돌던 수집을 중단 표시 없이 멈춘다(다시 켜지면 남은 기간을 이어서 수집)"""
+        for d in list(self.run.values()):
+            if d['t'] + d['dur'] > time.time() + 30: d['_suspend'] = 1; d['_skip'] = 1
+            d['_stop'].set()
+        for _ in range(50):
+            if not self.run: break
+            time.sleep(.2)
 
     def stop(self, i=None, skip=0):
         for d in [self.run[i]] if i in self.run else list(self.run.values()) if i is None else []:
