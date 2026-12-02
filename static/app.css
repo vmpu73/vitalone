@@ -140,3 +140,5 @@ header .tabsx{overflow-x:auto;scrollbar-width:none;flex:0 1 auto;min-width:0}hea
 @media(max-width:1360px){header .fcb{display:none}}
 .card h2 .cdl,.card h2 .pin{font-size:12.5px;font-weight:500;text-decoration:none;padding:0 2px;min-height:0;border:0;background:none;color:var(--ac)}.card h2 .cdl:hover,.card h2 .pin:hover{text-decoration:underline}
 @media(max-width:1500px){header .gsw{max-width:240px}}@media(max-width:1360px){header .gsw{max-width:170px}}
+
+.dlg .dlgx{position:absolute;top:10px;right:12px;min-height:0;width:30px;height:30px;padding:0;border:0;background:transparent;font-size:20px;line-height:1;color:var(--mut,#6b7480);cursor:pointer;border-radius:4px}.dlg .dlgx:hover{background:var(--hov,rgba(0,0,0,.06));color:inherit}.dlg>h2{padding-right:34px}

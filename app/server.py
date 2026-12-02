@@ -712,10 +712,20 @@ async def devlogin(r):
     return J({'n': sum(v[2] > time.time() for v in f.mem.values()), 'days': 30})
 
 
+CORE, CORESTOP = {}, {}   # Edge Cores 화면이 읽는 중인 Edge(브라우저가 주기적으로 묻는다): 실행 중인 작업에 보이고 거기서 멈출 수 있게
+
+
+def core_live(): now = time.time(); [CORE.pop(k) for k, v in list(CORE.items()) if now - v['t'] > 40]; return CORE
+
+
 @need('viewer')
 async def edgecores(r):
     x = target(r)
     if x['kind'] != 'edge' or x.get('error'): raise ValueError('Select an Edge')
+    k_ = (x['id'], r['u']['name'])
+    if r.query.get('bye'): CORE.pop(k_, None); return J({'ok': 1})
+    if CORESTOP.pop(k_, None): CORE.pop(k_, None); return J({'stopped': 'Stopped in Running Tasks'})
+    c_ = CORE.get(k_) or {'since': time.time()}; c_['t'] = time.time(); CORE[k_] = c_
     t0 = time.time(); d = await off(inspect_.cores, fab(), x); await off(lambda: REC.put('core', x['id'], x['name'], r['u']['name'], {k: d[k] for k in ('dp', 'svc', 'proc', 'group', 'mem') if k in d}, since=t0)); return J(d)
 
 
@@ -898,7 +908,17 @@ def myips():
     try:
         for x in socket.getaddrinfo(socket.gethostname(), None): o.add(x[4][0])
     except OSError: pass
-    for h in [v.c['addr'] for v in (FAB.vcs.values() if FAB else [])][:3]:
+    T = []; nets = set()
+    for x in (list(FAB.idx.values()) if FAB else []):          # 장비 쪽에서 보이는 이 어플라이언스 주소는 경로(인터페이스)마다 다르다
+        ip = x.get('ip') or ''
+        if x.get('kind') in ('host', 'edge', 'mgr') and ip.count('.') == 3 and ip.rsplit('.', 1)[0] not in nets: nets.add(ip.rsplit('.', 1)[0]); T.append(ip)
+    try:
+        import subprocess
+        for l in subprocess.run(['ip', '-o', '-4', 'addr'], capture_output=True, text=True, timeout=3).stdout.splitlines():
+            m = re.search(r'inet (\d+\.\d+\.\d+\.\d+)', l)
+            if m: o.add(m.group(1))
+    except Exception: pass
+    for h in ([v.c['addr'] for v in (FAB.vcs.values() if FAB else [])][:3] + T[:20]):
         try:
             k = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); k.connect((h, 443)); o.add(k.getsockname()[0]); k.close()
         except OSError: pass
@@ -1078,7 +1098,7 @@ async def policy(r):
 
 
 @need('viewer')
-async def conn(r): return J(dict(STAT, open=FAB.opened() if FAB else 0, live=len(LIVE), cap=len(C.run), col=len(COL.run), alert=len(ALR.active()), sync=SY['run'], rec=len(REC.on), full=REC.full, t=(FAB.tree_ or {}).get('t') if FAB else None))
+async def conn(r): return J(dict(STAT, open=FAB.opened() if FAB else 0, live=len(LIVE) + len(core_live()), cap=len(C.run), col=len(COL.run), alert=len(ALR.active()), sync=SY['run'], rec=len(REC.on), full=REC.full, t=(FAB.tree_ or {}).get('t') if FAB else None))
 
 
 def prune_all():
@@ -1348,6 +1368,10 @@ async def halt_all(quiet=False):
                 if not quiet: await w.send_json({'t': time.time(), 'stopped': 'Stopped in Running Tasks (Stop all)'})
                 await w.close()
             except Exception: pass
+    LIVE.clear()                                     # 읽기 고리가 바로 끝나고 실행 중인 작업에서도 바로 빠진다
+    if not quiet:
+        for k in list(core_live()): CORESTOP[k] = time.time(); n['live'] += 1
+        CORE.clear()
     for d in C.run.values(): d['stop'] = True
     COL.stop(skip=1)
     if FAB and getattr(FAB, 'hstop', None): FAB.hstop.set()
@@ -1378,6 +1402,7 @@ def act_state():
     if f: conns += [{'dev': v.c.get('name') or v.c['addr'], 'ip': v.c['addr'], 'kind': 'vCenter API', 'idle': round(now - v.last), 'busy': v.busy} for v in f.vcs.values() if v.s]
     def nm_(i): x = f.idx.get(i[4:] if i.startswith('top:') else i) if f else None; return (label(x) if x and x.get('kind') in ('lif', 'vnic') else (x or {}).get('name')) or i
     live = [{'id': 'live:' + i, 'name': nm_(i), 'kind': 'esxtop' if i.startswith('top:') else 'Live values', 'viewers': len(w), 'who': WHO.get(i, ''), 'since': SINCE.get(i), 'rec': (('top', i[4:]) if i.startswith('top:') else ('live', i)) in REC.on} for i, w in LIVE.items()]
+    live += [{'id': 'core:%s|%s' % (e, u), 'name': nm_(e), 'kind': 'Edge Cores', 'viewers': 1, 'who': u, 'since': v['since'], 'rec': ('core', e) in REC.on} for (e, u), v in core_live().items()]
     live += [{'id': 'col:' + d['id'], 'name': ', '.join(o['name'] for o in d['objs']), 'kind': 'Timed collection', 'viewers': 0, 'who': d['who'], 'since': d['t'], 'rec': True} for d in list(COL.run.values())]
     caps = [{'id': d['id'], 'who': d['who'], 'points': len(d['points']), 'left': max(0, round(d['t'] + d['secs'] - now)), 'since': d['t']} for d in C.run.values()]
     jobs = [dict(j, name=nm.get(j['dev'], j['dev'])) for j in JOBS.rows()]
@@ -1402,6 +1427,8 @@ async def act_post(r):
                     try: await w.send_json({'t': time.time(), 'stopped': 'Stopped in Running Tasks by %s' % r['u']['name']}); await w.close()
                     except Exception: pass
                 LIVE.pop(i, None); WAKE.get(i) and WAKE[i].set(); n += 1
+            elif k.startswith('core:'):
+                e, _, u = k[5:].partition('|'); CORESTOP[(e, u)] = time.time(); CORE.pop((e, u), None); await off(REC.stop, [('core', e)]); n += 1
             elif k.startswith('col:'): COL.stop(k[4:]); n += 1
             elif k.startswith('cap:') and k[4:] in C.run: C.run[k[4:]]['stop'] = True; n += 1
         S.audit(r['u']['name'], 'activity.stop', n=n); return J({'stopped': n, 'state': act_state()})

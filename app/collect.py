@@ -227,14 +227,14 @@ class Collect:
                 elif re.search(r'half-open', c, re.I) and mx[1] > 0:
                     F.append(['Warning', nm.get(x, x), c, 'Half-open connections (SYN without answer): up to %s at %s. The far side is not answering or a scan is running' % (mx[1], iso(mx[0])[11:]), iso(first)])
                 elif c.endswith('%') and mx[1] >= 90:
-                    F.append(['Critical' if mx[1] >= 95 else 'Warning', nm.get(x, x), c, 'Reached %s%% at %s' % (round(mx[1], 1), iso(mx[0])[11:]), iso(mx[0])])
+                    F.append(['Critical' if mx[1] >= 95 else 'Warning', nm.get(x, x), c, 'Reached %s%% at %s%s' % (round(mx[1], 1), iso(mx[0])[11:], '. The CLI commands that VitalOne runs use the service cores and add 10 to 20 points, so check the level outside the collection too' if 'service core' in c.lower() else ''), iso(mx[0])])
         for c in r['changes']: F.append([sev.get(c['sev'], 'Info'), c['dev'], c['item'] or c['cat'], '%s: %s -> %s (between %s and %s)' % (c['what'], c['a'], c['b'], iso(c['t0'])[11:], iso(c['t1'])[11:]), iso(c['t1'])])
         F.sort(key=lambda z: (['Critical', 'Warning', 'Info'].index(z[0]) if z[0] in ('Critical', 'Warning', 'Info') else 3, z[4]))
         fh = ['Severity', 'Object', 'Item', 'What happened', 'Time']
         if not F: F = [['OK', '', '', 'No drops, errors, half-open connections, utilization of 90% or more, or state changes during the window', '']]
         info = [['Name', r.get('name', '')], ['Started', iso(r['t'])], ['Ended', iso(r.get('end') or 0)], ['First value', iso(min(allr)) if allr else ''], ['Last value', iso(max(allr)) if allr else ''], ['Values cover', ('%d min %d s' % divmod(max(allr) - min(allr), 60)) if allr else ''], ['Time zone', tz], ['Interval', '%s s' % r.get('iv', '')], ['Objects', ', '.join(o['name'] for o in r['objs'])], ['Collected', ', '.join(r.get('items', []))], ['Samples', r.get('n', '')], ['By', r.get('who', '')], ['', ''],
                 ['Sheet', 'What it shows'], ['Findings', 'Look here first: drops and errors, half-open connections, high utilization and state changes during the window'], ['All values', 'Every metric of every object, one row per interval. Counters are shown as per-second rates'], ['Summary', 'Lowest, average and highest value of each metric, and when the highest was seen'], ['Changes', 'State that changed between snapshots (BGP, routes, HA, tunnels, LB members)'], ['<object>', 'The values of one object']]
-        if fm == 'xlsx': return xlsx.book([('Run info', ['Item', 'Value'], info), ('Findings', fh, F), ('All values', allh, allR), sh] + ([ch] if r['changes'] else []) + data)
+        if fm == 'xlsx': return xlsx.book([('Run info', ['Item', 'Value'], info), ('Findings', fh, F), ('All values', allh, allR), sh, ch if r['changes'] else ('Changes', ch[1], [['', '', '', '', '', '', '', 'No state change was found' if 'state' in r.get('items', []) else 'State was not compared (option not selected)', '', '', '']])] + data)
         def sheet(h, R): s_ = io.StringIO(); w = csv.writer(s_); w.writerow(h); w.writerows(R); return '\ufeff' + s_.getvalue()
         b = io.BytesIO()
         with zipfile.ZipFile(b, 'w', zipfile.ZIP_DEFLATED) as z:
