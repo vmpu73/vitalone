@@ -8,4 +8,5 @@ find /var/lib/nsx-troubleshooter -mindepth 1 -delete; apt-get clean; rm -rf /var
 echo nsx-troubleshooter > /etc/hostname; printf '127.0.0.1 localhost\n127.0.1.1 nsx-troubleshooter\n' > /etc/hosts
 journalctl --rotate; journalctl --vacuum-time=1s; find /var/log -type f -exec truncate -s0 {} +; rm -f /root/.bash_history /home/*/.bash_history
 truncate -s0 /etc/machine-id; rm -f /var/lib/dbus/machine-id /var/lib/systemd/random-seed
+rm -rf /tmp/* /var/tmp/*
 fstrim -av; sync; systemctl poweroff
