@@ -1,7 +1,7 @@
 """기간 수집 — 고른 객체를 정한 기간, 정한 간격으로 읽어 어플라이언스에 저장한다. 정한 시간이 되면 스스로 끝난다."""
 import concurrent.futures as cf, csv, gzip, io, json, os, re, secrets, shutil, threading, time, zipfile
 import cmpstate, inspect_
-MAXOBJ, MAXDUR, MINIV, RUNS = 8, 3600, 10, 2
+MAXOBJ, MAXDUR, MINIV, RUNS = 12, 86400, 5, 4
 LOGF = {'edge': ('edgeroot', '/var/log/syslog'), 'host': ('host', '/var/log/vmkernel.log')}
 
 
@@ -23,9 +23,24 @@ def mwant(k, sel):
 
 class Collect:
     def __init__(self, store, fab, label):
-        self.s, self.fab, self.label, self.run, self.lock = store, fab, label, {}, threading.Lock(); self.dir = os.path.join(store.root, 'collections'); os.makedirs(self.dir, exist_ok=True)
+        self.on_value = None; self.s, self.fab, self.label, self.run, self.lock = store, fab, label, {}, threading.Lock(); self.dir = os.path.join(store.root, 'collections'); os.makedirs(self.dir, exist_ok=True)
         store.q('create table if not exists coll(id text primary key, t real, who text, state text, exp real, doc text)')
-        for r in store.q("select id from coll where state='running'"): store.q("update coll set state='interrupted' where id=?", r['id'])
+        self.resume = []      # 재시작 전 실행 중이던 수집: 남은 기간이 있으면 이어 간다(resume_pending)
+        for r in store.q("select id,doc from coll where state='running'"):
+            try: d = json.loads(r['doc'])
+            except ValueError: d = {}
+            if d and d.get('t', 0) + d.get('dur', 0) > time.time() + 30: self.resume.append(d)
+            else: store.q("update coll set state='interrupted' where id=?", r['id'])
+
+    def resume_pending(self):
+        f = self.fab()
+        for d in self.resume:
+            xs = [f.idx[o['id']] for o in d.get('objs', []) if o['id'] in f.idx]
+            if not xs: self.s.q("update coll set state='interrupted' where id=?", d['id']); continue
+            d.update(dur=int(d['t'] + d['dur'] - time.time()), state='running', note='Continued after the appliance restarted', _stop=threading.Event(), _resume=1); d.setdefault('err', {}); d.setdefault('last', {}); d.setdefault('states', [])
+            with self.lock: self.run[d['id']] = d
+            threading.Thread(target=self._go, args=(d, xs), daemon=True).start()
+        self.resume = []
 
     def p(self, i, n=''):
         if not re.match(r'^[0-9a-f]{10}$', str(i)): raise ValueError('Collection not found')
@@ -80,7 +95,7 @@ class Collect:
                 prev[x['id']] = (t, c); bad[x['id']] = 0; return x, t, {k: round(v, 3) for k, v in o.items()}, ''
             except Exception as e: bad[x['id']] = bad.get(x['id'], 0) + 1; return x, time.time(), None, str(e) or type(e).__name__
         try:
-            if 'state' in d['items']: self._state(d, xs, 'start')
+            if 'state' in d['items'] and not d.get('_resume'): self._state(d, xs, 'start')
             end = d['t1'] = time.time() + d['dur']      # 기간은 시작 상태를 읽은 다음부터 잰다
             ns = time.time() + d['sv'] if d['sv'] else 9e12; nx = time.time()
             with gzip.open(self.p(d['id'], 'live.jsonl.gz'), 'at') as h, cf.ThreadPoolExecutor(4) as p:
@@ -92,6 +107,9 @@ class Collect:
                             if v is None: d['err'][self.label(x)] = e; continue
                             d['last'][x['id']] = [t, v]
                             h.write(json.dumps([round(t, 2), x['id'], v], ensure_ascii=False) + '\n')
+                            if self.on_value:
+                                try: self.on_value(x['id'], t, v)
+                                except Exception: pass
                             hot = max([z for k, z in v.items() if re.match(r'Core \d+ %', k)] or [0])
                             if d['guard'] and x['kind'] == 'edge' and hot >= 90: d['note'] = 'Stopped by the safety limit: a datapath core of %s reached %.0f%%' % (x['name'], hot); d['_skip'] = 1; stop.set()
                         d['n'] += 1; h.flush(); g = [x for x in live if bad.get(x['id'], 0) >= 3]

@@ -254,7 +254,13 @@ class Captures:
                     e = max(e, k[2])
                 f['miss'][b] += sum(1 for k in lost if k[0] != 'D')
         rows = sorted(({'src': '%s:%s' % (k[0], k[1] or ''), 'dst': '%s:%s' % (k[2], k[3] or ''), 'proto': k[4], 'n': f['n'], 'miss': f['miss'], 'uniq': max(f['n'])} for k, f in F.items()), key=lambda r: (-sum(r['miss']), -r['uniq']))
-        return {'points': [p['name'] for p in P], 'rows': rows[:300], 'total': len(rows), 'cut': cut, 'miss': [sum(f['miss'][n] for f in F.values()) for n in range(N)]}
+        pk = [sum(cnt[n].values()) for n in range(N)]; shared = sum(1 for f in F.values() if sum(1 for c in f['n'] if c) >= 2)
+        miss = [sum(f['miss'][n] for f in F.values()) for n in range(N)]; empty = [P[n]['name'] for n in range(N) if not pk[n]]
+        if empty: verdict, why = 'cannot', 'No packets were captured at %s, so loss between points cannot be judged. Check the filter of that point and whether the traffic passes it' % ', '.join(empty)
+        elif not shared: verdict, why = 'cannot', 'The points captured different traffic (no flow was seen at two or more points), so loss cannot be judged. Use the same filter at every point'
+        elif any(miss): verdict, why = 'loss', ''
+        else: verdict, why = 'ok', 'Every packet seen at one point was also seen at the others while both were capturing (%d shared flows)' % shared
+        return {'points': [p['name'] for p in P], 'rows': rows[:300], 'total': len(rows), 'cut': cut, 'miss': miss, 'pk': pk, 'shared': shared, 'verdict': verdict, 'why': why}
 
     def packets(self, cid, n, limit=400):
         out, t0 = [], None

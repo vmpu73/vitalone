@@ -127,3 +127,14 @@ nav h6{margin:8px 16px 4px;font-size:13px;font-weight:700;color:var(--fg)}nav se
 .tft{align-items:center;gap:8px;flex-wrap:nowrap}.tft .pgr{flex:none}.dlg .tdl{display:none}
 .ttc{min-width:0}.ttc .pur{margin:2px 0 0;color:var(--mut);font-size:13.5px;max-width:980px}
 .colo{border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin:0 0 8px;width:100%}.chips:has(.colo){display:block}
+
+/* 노트북 폭: 메뉴 · 검색 · 상태 칩이 잘리지 않게 줄인다 */
+header .tabsx{overflow-x:auto;scrollbar-width:none;flex:0 1 auto;min-width:0}header .tabsx::-webkit-scrollbar{display:none}header .tabsx button{white-space:nowrap}
+@media(max-width:1500px){header .tabsx button{padding:0 12px!important}.gs{min-width:200px}}
+@media(max-width:1360px){header .tabsx button{padding:0 9px!important;font-size:13px!important}.ico.sy span,.who>span:not(.ic){display:none}.gs{min-width:150px}header .logo small{display:none}}
+.otiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-bottom:14px}@media(max-width:1100px){.otiles{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.otile{display:flex;flex-direction:column;align-items:flex-start;gap:4px;text-align:left;cursor:pointer;border-left:4px solid var(--line)!important;min-height:96px}.otile:hover{box-shadow:0 2px 10px #0002}.otile .ot{color:var(--mut);font-size:13px}.otile b{font-size:22px}.otile small{color:var(--mut)}
+.otile.bad{border-left-color:var(--bad)!important}.otile.bad b{color:var(--bad)}.otile.warn{border-left-color:var(--warn)!important}.otile.ok{border-left-color:#2f8f5b!important}
+.osh{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.osh .card{margin:0;text-align:left;display:flex;flex-direction:column;gap:4px;cursor:pointer}.osh .card:hover{border-color:var(--ac)}
+.osum{display:flex;flex-wrap:wrap;gap:10px 28px;margin:10px 0 14px;padding:10px 14px;border:1px solid var(--line);border-radius:6px;background:var(--card)}.osum div{display:flex;flex-direction:column;gap:2px}.osum span{font-size:12px;color:var(--mut)}.osum b{font-weight:600}
+@media(max-width:1360px){header .fcb{display:none}}

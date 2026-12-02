@@ -2,7 +2,7 @@ import asyncio, calendar, urllib.parse, datetime, io, ipaddress, json, os, re, s
 from aiohttp import web, WSMsgType
 sys.path.insert(0, os.path.dirname(__file__))
 from store import Store, ROLES
-import xlsx
+import xlsx, alerts
 from devices import Fabric, STAT
 from vsphere import VC, peer
 from capture import Captures
@@ -282,6 +282,45 @@ async def rec_zip(r):
 
 
 @need('viewer')
+async def alerts_get(r):
+    """조건 · 지금 발생 중 · 최근 기록 · 발송 경로 설정 여부"""
+    act = ALR.active(); c = S.get('notify') or {}
+    rules = [dict(x, active=x['id'] in act, now=ALR.now(x['id'])) for x in ALR.rules()]
+    return J({'rules': rules, 'events': ALR.events(int(r.query.get('n', 300))), 'delivery': {'smtp': bool((c.get('smtp') or {}).get('host')), 'syslog': bool((c.get('syslog') or {}).get('host')), 'webhook': bool((c.get('webhook') or {}).get('url'))}})
+
+
+@need('operator')
+async def alerts_post(r):
+    b = await r.json(); u = r['u']['name']
+    if b.get('add'):
+        n = []
+        for z in b['add'][:50]: n.append(ALR.add(u, z['obj'], z.get('name') or z['obj'], z['metric'], z.get('op', '>'), z['val'], z.get('hold', 0)))
+        S.audit(u, 'alert.add', n=len(n)); return J({'ids': n})
+    if b.get('delete'): ALR.delete(str(b['delete'])); S.audit(u, 'alert.delete', id=b['delete']); return J({'ok': 1})
+    if 'enable' in b: ALR.enable(str(b['id']), bool(b['enable'])); return J({'ok': 1})
+    raise ValueError('Invalid request')
+
+
+@need('admin')
+async def notify_get(r):
+    c = json.loads(json.dumps(S.get('notify') or {}))
+    if (c.get('smtp') or {}).get('pwe'): c['smtp'].pop('pwe'); c['smtp']['has_pw'] = True
+    return J(c)
+
+
+@need('admin')
+async def notify_post(r):
+    b = await r.json(); c = S.get('notify') or {}
+    if b.get('test'): return J({'result': await off(ALR.send, 'Test message from VitalOne. If you can read this, alert delivery works.') or 'No delivery is set up'})
+    for k in ('smtp', 'syslog', 'webhook'):
+        if k in b:
+            v = {x: str(y)[:500] for x, y in (b[k] or {}).items() if x in ('host', 'port', 'security', 'user', 'password', 'from', 'to', 'proto', 'url', 'insecure')}
+            if k == 'smtp': pw = v.pop('password', ''); v['pwe'] = S.f.encrypt(pw.encode()).decode() if pw else (c.get('smtp') or {}).get('pwe', '')
+            c[k] = v
+    S.put('notify', c); S.audit(r['u']['name'], 'alert.delivery', smtp=bool((c.get('smtp') or {}).get('host')), syslog=bool((c.get('syslog') or {}).get('host')), webhook=bool((c.get('webhook') or {}).get('url'))); return J({'ok': 1})
+
+
+@need('viewer')
 async def xlsx_post(r):
     """화면의 표를 Excel로(머리글 · 행을 받아 그대로)"""
     b = await r.json(); head = [str(h)[:200] for h in (b.get('head') or [])][:200]; rows = (b.get('rows') or [])[:200000]
@@ -464,7 +503,7 @@ async def poller(i):
                     elif k.startswith('b:'): out[k[2:]] = d * 8e-6
                     elif k.startswith('r:'): out[k[2:]] = d
                     elif k.startswith('d:') and (d > 0 or not k.startswith('d:rx_') and not k.startswith('d:tx_')): out['drop %s/s' % k[2:]] = d
-            if out: await off(REC.put, 'live', i, label(x), WHO.get(i, ''), {k: round(v, 3) for k, v in out.items()}, t)
+            if out: await off(REC.put, 'live', i, label(x), WHO.get(i, ''), {k: round(v, 3) for k, v in out.items()}, t); ALR.feed(i, t, out)
             prev = (t, c); msg = {'t': t, 'v': {k: round(v, 3) for k, v in out.items()}, 'cost': round(t - t0, 2)}
         except Exception as e:
             msg = {'t': time.time(), 'error': str(e) or type(e).__name__, 'cost': round(time.time() - t0, 2)}
@@ -742,7 +781,10 @@ SDEF = {'banner': '', 'session_h': 8, 'pw_min': 10, 'lock_n': 5, 'lock_min': 5, 
 SLIM = {'session_h': (1, 24), 'pw_min': (10, 64), 'lock_n': (3, 10), 'lock_min': (1, 60), 'keep': (10, 1000), 'keep_days': (1, 365), 'rec_days': (1, 365), 'audit_days': (30, 1095), 'cap_secs': (1, 300), 'record': (0, 1), 'idle_s': (15, 600), 'live_min': (0, 1440)}
 
 
-def sett(): return dict(SDEF, **(S.get('settings') or {}))
+def sett():
+    st = S.get('settings') or {}; c = dict(SDEF, **st)
+    if not st.get('m15'): c['live_min'] = 0      # 1.5: 실시간은 사용자가 멈출 때까지(예전에 저장한 10분 자동 멈춤을 없앤다)
+    return c
 
 
 @need('viewer')
@@ -751,7 +793,7 @@ async def set_get(r): return J(dict(sett(), live_max=ff.L['live']))
 
 @need('admin')
 async def set_put(r):
-    b, c = await r.json(), sett()
+    b, c = await r.json(), sett(); c['m15'] = 1
     for k, (lo, hi) in SLIM.items():
         if k in b:
             v = int(b[k])
@@ -1005,7 +1047,7 @@ async def policy(r):
 
 
 @need('viewer')
-async def conn(r): return J(dict(STAT, open=FAB.opened() if FAB else 0, live=len(LIVE), cap=len(C.run), col=len(COL.run), sync=SY['run'], rec=len(REC.on), full=REC.full, t=(FAB.tree_ or {}).get('t') if FAB else None))
+async def conn(r): return J(dict(STAT, open=FAB.opened() if FAB else 0, live=len(LIVE), cap=len(C.run), col=len(COL.run), alert=len(ALR.active()), sync=SY['run'], rec=len(REC.on), full=REC.full, t=(FAB.tree_ or {}).get('t') if FAB else None))
 
 
 def prune_all():
@@ -1214,12 +1256,24 @@ async def up(app):
     app['rp'] = asyncio.create_task(reaper(app))
     if FAB and S.q('select 1 from span limit 1'): app['cl'] = asyncio.create_task(off_bg(C.cleanup_stale))
     if FAB and S.q('select 1 from job limit 1'): app['jb'] = asyncio.create_task(off_bg(JOBS.sweep))      # 앱이 죽기 전에 띄운 작업이 장비에 남았는지 확인
+    if FAB and COL.resume: app['cr'] = asyncio.create_task(off_bg(COL.resume_pending))      # 재시작 전에 돌던 수집을 이어 간다
 
 
 async def off_bg(f): return await off(f)
 
 
 COL = collect.Collect(S, lambda: FAB, label)
+
+
+def notify_conf():
+    c = json.loads(json.dumps(S.get('notify') or {})); m = c.get('smtp') or {}
+    if m.get('pwe'):
+        try: m['password'] = S.f.decrypt(m['pwe'].encode()).decode()
+        except Exception: m['password'] = ''
+    return c
+
+
+ALR = alerts.Alerts(S, notify_conf); COL.on_value = ALR.feed
 
 
 @need('viewer')
@@ -1347,7 +1401,7 @@ def app():
     g('/api/cap/{cid}/compare', cap_compare); g('/api/cap/{cid}/zip', cap_zip); g('/api/cap/{cid}/{n:\\d+}/packets', cap_packets); g('/api/cap/{cid}/{n:\\d+}.pcap', cap_file)
     g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); g('/api/health/progress', health_prog); p('/api/health', health_cancel); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/calls', calls); g('/api/collect', col_list); p('/api/collect', col_post); g('/api/collect/{id}', col_get)
     g('/api/cap/{cid}/{n:\\d+}/tcp', cap_tcp); g('/api/hostkeys', hostkeys); p('/api/hostkeys', hostkeys); p('/api/password', password)
-    g('/api/data', data_get); p('/api/data', data_post); g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); g('/api/devlogin', devlogin); p('/api/devlogin', devlogin); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); p('/api/xlsx', xlsx_post); g('/api/rec/on', rec_on); g('/api/rec/space', rec_space); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/state/{id:[0-9a-f]{8}}', st_get); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); p('/api/watch', watch_post); g('/api/logical', logical); g('/api/focus', focus_get); p('/api/focus', focus_put); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
+    g('/api/data', data_get); p('/api/data', data_post); g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); g('/api/devlogin', devlogin); p('/api/devlogin', devlogin); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/alerts', alerts_get); p('/api/alerts', alerts_post); g('/api/notify', notify_get); p('/api/notify', notify_post); p('/api/xlsx', xlsx_post); g('/api/rec/on', rec_on); g('/api/rec/space', rec_space); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/state/{id:[0-9a-f]{8}}', st_get); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); p('/api/watch', watch_post); g('/api/logical', logical); g('/api/focus', focus_get); p('/api/focus', focus_put); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
 
 
 if __name__ == '__main__':
