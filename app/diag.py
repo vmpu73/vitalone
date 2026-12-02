@@ -567,6 +567,9 @@ def tep_mtu(f, size, src=None, dst=None):
     return V.T(['Hosts', 'vmk', 'Source TEP', 'Peer', 'Destination TEP', 'vmk MTU', 'Result', 'Avg RTT (ms)', 'Error'], rows, (5, 7), 'ICMP data %d bytes + headers 28 bytes = %d bytes, DF set. The direction that starts at Edge TEPs is not tested' % (size, size + 28))
 
 
+TFC = {'PHYS': 'Physical NIC', 'LR': 'Router (Tier-0/Tier-1)', 'LS': 'Segment', 'DFW': 'Distributed Firewall', 'EDGE_FW': 'Gateway Firewall', 'FW_BRIDGE': 'Bridge firewall', 'BRIDGE': 'Bridge', 'EDGE_TUNNEL': 'Edge tunnel', 'EDGE_HOSTSWITCH': 'Edge switch', 'LB': 'Load balancer', 'NAT': 'NAT', 'IPSEC': 'IPsec VPN', 'SPOOFGUARD': 'SpoofGuard', 'SERVICE_INSERTION': 'Service insertion', 'DLB': 'Distributed load balancer', 'VMC': 'VMC', 'ROUTE': 'Route lookup', 'L2VPN': 'L2 VPN', 'ARP': 'ARP', 'IDFW': 'Identity firewall'}
+
+
 def traceflow(f, q):
     src, dst = str(ipa.ip_address(q['src'].strip())), str(ipa.ip_address(q['dst'].strip())); t = f.topo(); A, B = t.locate(src), t.locate(dst); proto = q.get('proto', 'tcp')
     if not A.get('port'): raise ValueError('The source IP must belong to a VM on an NSX segment')
@@ -584,9 +587,15 @@ def traceflow(f, q):
         try: f.nsx.req('DELETE', p)
         except RuntimeError as e:
             if ' 404 ' not in str(e): raise
-    rows = []
+    rows = []; RN = {}
+    def rule(i):                                  # 방화벽 룰 번호 → 이름(NSX 검색, 못 찾으면 번호만)
+        if i not in RN:
+            try: r_ = (f.nsx.get('/policy/api/v1/search/query', params={'query': 'resource_type:Rule AND rule_id:%s' % i}).get('results') or [{}])[0]; RN[i] = r_.get('display_name') or ''
+            except Exception: RN[i] = ''
+        return 'Rule %s%s' % (i, ' "%s"' % RN[i] if RN[i] else '')
     for n, x in enumerate(o, 1):
-        k = x.get('resource_type', '').replace('TraceflowObservation', '').replace('Policy', ''); rows.append([n, {'!': 'bad' if 'Dropped' in k else 'ok' if 'Delivered' in k else '', 'v': k}, x.get('transport_node_name'), x.get('component_type'), x.get('component_name', ''), x.get('reason') or x.get('arp_fail_reason') or (('Rule %s' % x['acl_rule_id']) if x.get('acl_rule_id') else '')])
+        k = x.get('resource_type', '').replace('TraceflowObservation', '').replace('Policy', ''); ct = x.get('component_type') or ''
+        rows.append([n, {'!': 'bad' if 'Dropped' in k else 'ok' if 'Delivered' in k else '', 'v': k}, x.get('transport_node_name'), TFC.get(ct, ct.replace('_', ' ').title() if ct else ''), x.get('component_name', ''), x.get('reason') or x.get('arp_fail_reason') or (rule(x['acl_rule_id']) if x.get('acl_rule_id') else '')])
     v = V.T(['Order', 'Result', 'Node', 'Component', 'Name', 'Reason · Rule'], rows, (0,), 'This is a test packet created by NSX, not real traffic')
     d = [r for r in rows if r[1]['!'] == 'bad']; g = [r for r in rows if r[1]['!'] == 'ok']; last = rows[-1] if rows else None
     vip = B.get('vs') or (B.get('dnat') and t.vsip.get(str(B['dnat']).split('/')[0])); lb = bool(vip)

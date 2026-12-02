@@ -232,7 +232,7 @@ def fname(*a): return re.sub(r'[\\/:*?"<>|\s]+', '_', '_'.join(str(x) for x in a
 
 def dl(body, name, fm):
     ct = {'csv': 'text/csv; charset=utf-8', 'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'zip': 'application/zip'}[fm]
-    return web.Response(body=body if isinstance(body, bytes) else body.encode(), headers={'Content-Disposition': "attachment; filename*=UTF-8''%s.%s" % (urllib.parse.quote(name), fm), 'Content-Type': ct})
+    return web.Response(body=body if isinstance(body, bytes) else body.encode(), headers={'Content-Disposition': 'attachment; filename="%s.%s"; filename*=UTF-8\'\'%s.%s' % (re.sub(r'[^A-Za-z0-9._-]+', '_', name).strip('_') or 'VitalOne', fm, urllib.parse.quote(name), fm), 'Content-Type': ct})
 
 
 @need('viewer')
@@ -921,8 +921,14 @@ async def changes(r):
             ad = abs(x.get('_last_modified_time', 0) - x.get('_create_time', 0)) < 2000
             out.append({'t': x['_last_modified_time'] / 1000, 'src': 'NSX', 'sev': 'info', 'kind': 'Change', 'obj': x.get('display_name', ''), 'msg': '%s %s' % (k, 'Created' if ad else 'Change'), 'who': x.get('_last_modified_user', '')})
     def al():
-        for x in f.nsx.all('/api/v1/alarms?after=%d' % (a * 1000)):
-            out.append({'t': (x.get('last_reported_time') or x.get('_last_modified_time') or 0) / 1000, 'src': 'NSX', 'sev': 'ok' if x.get('status') == 'RESOLVED' else 'bad' if x.get('severity') in ('CRITICAL', 'HIGH') else 'warn', 'kind': 'Alarm', 'obj': x.get('node_display_name') or x.get('entity_id', ''), 'msg': '%s — %s%s' % (x.get('event_type_display_name') or x.get('event_type'), x.get('summary') or x.get('description', ''), ' (resolved)' if x.get('status') == 'RESOLVED' else ''), 'who': ''})
+        seen = set(); L = []
+        for x in f.nsx.all('/api/v1/alarms?after=%d' % (a * 1000)) + f.nsx.all('/api/v1/alarms?status=OPEN'):   # 기간 안에 보고된 것 + 기간 전부터 열려 있는 것
+            k = x.get('id') or id(x)
+            if k not in seen: seen.add(k); L.append(x)
+        for x in L:
+            t0_ = (x.get('last_reported_time') or x.get('_last_modified_time') or 0) / 1000
+            if t0_ < a: x = dict(x, summary='Still open, first reported %s UTC. %s' % (time.strftime('%Y-%m-%d %H:%M', time.gmtime(t0_)), x.get('summary') or x.get('description', ''))); t0_ = a
+            out.append({'t': t0_, 'src': 'NSX', 'sev': 'ok' if x.get('status') == 'RESOLVED' else 'bad' if x.get('severity') in ('CRITICAL', 'HIGH') else 'warn', 'kind': 'Alarm', 'obj': x.get('node_display_name') or x.get('entity_id', ''), 'msg': '%s — %s%s' % (x.get('event_type_display_name') or x.get('event_type'), x.get('summary') or x.get('description', ''), ' (resolved)' if x.get('status') == 'RESOLVED' else ''), 'who': ''})
     def app_():
         if not own: hid[0] += S.q('select count(*) n from audit where t>? and what!=?', a, 'login')[0]['n']; return
         for x in S.q('select * from audit where t>? order by t desc limit 300', a):

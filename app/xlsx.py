@@ -1,9 +1,19 @@
 """외부 라이브러리 없이 .xlsx 만들기(어플라이언스는 인터넷이 없을 수 있다).
 시트마다 머리글 굵게 · 첫 줄 고정 · 필터, 열 폭은 내용에 맞춤, 숫자는 숫자로 넣는다."""
-import io, re, zipfile
+import datetime, io, re, zipfile
 from xml.sax.saxutils import escape
 
 _BAD = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f]')
+_DT = re.compile(r'^(\d{4})-(\d\d)-(\d\d)[ T](\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,6}))?)?$')
+_E0 = datetime.datetime(1899, 12, 30)
+
+
+def _serial(m):
+    """'2026-12-03 10:00:05' → 엑셀 날짜 숫자(표시는 서식으로). 엑셀이 날짜로 정렬 · 계산 · 차트에 쓴다"""
+    try:
+        d = datetime.datetime(*[int(x) for x in m.groups()[:5]], int(m.group(6) or 0), int((m.group(7) or '0').ljust(6, '0')))
+    except ValueError: return None
+    return (d - _E0).total_seconds() / 86400
 
 
 def _col(n):
@@ -14,13 +24,20 @@ def _col(n):
 
 
 def _w(v):
-    t = str(v); return sum(2 if ord(c) > 0x2e80 else 1 for c in t)
+    t = str(v)
+    if _DT.match(t.strip()): return 20
+    return sum(2 if ord(c) > 0x2e80 else 1 for c in t)
 
 
 def _cell(ref, v, head=False):
     if isinstance(v, bool): v = 'Yes' if v else 'No'
     if isinstance(v, (int, float)) and not head and v == v and abs(v) != float('inf'):
         return '<c r="%s"><v>%s</v></c>' % (ref, repr(v) if isinstance(v, float) else v)
+    if isinstance(v, str) and not head:
+        m = _DT.match(v.strip())
+        if m:
+            n = _serial(m)
+            if n is not None: return '<c r="%s" s="%d"><v>%r</v></c>' % (ref, 3 if m.group(7) else 2, n)
     t = escape(_BAD.sub('', '' if v is None else str(v)))
     return '<c r="%s" t="inlineStr"%s><is><t xml:space="preserve">%s</t></is></c>' % (ref, ' s="1"' if head else '', t)
 
@@ -53,6 +70,6 @@ def book(sheets):
         z.writestr('_rels/.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
         z.writestr('xl/workbook.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + ''.join('<sheet name="%s" sheetId="%d" r:id="rId%d"/>' % (escape(n, {'"': '&quot;'}), i + 1, i + 1) for i, (n, _, _) in enumerate(S)) + '</sheets></workbook>')
         z.writestr('xl/_rels/workbook.xml.rels', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + ''.join('<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet%d.xml"/>' % (i + 1, i + 1) for i in range(len(S))) + '<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>' % (len(S) + 1))
-        z.writestr('xl/styles.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF1B3A5C"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>')
+        z.writestr('xl/styles.xml', '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="2"><numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm:ss"/><numFmt numFmtId="165" formatCode="yyyy-mm-dd hh:mm:ss.000"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF1B3A5C"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="165" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>')
         for i, (_, head, rows) in enumerate(S): z.writestr('xl/worksheets/sheet%d.xml' % (i + 1), _sheet(head, rows))
     return o.getvalue()
