@@ -21,6 +21,10 @@ class Records:
         store.q('create table if not exists rec(id text primary key, kind text, obj text, name text, t0 real, t1 real, n integer, bytes integer, who text, note text)')
         if 'exp' not in {x[1] for x in store.db.execute('pragma table_info(rec)')}: store.db.execute('alter table rec add column exp real default 0'); store.db.commit()
         self.on = {}      # 사용자가 Record를 누른 대상만 저장한다
+        try:      # 재시작 전에 녹화 중이던 대상: 화면이 다시 연결되면(90초 안) 이어 쓴다
+            for k, v in json.load(open(os.path.join(self.dir, 'on.json'))):
+                if v.get('until', 0) > time.time(): v['seen'] = time.time(); self.on[tuple(k)] = v
+        except (OSError, ValueError): pass
         for r in store.q('select * from rec'):      # 비정상 종료 때 덜 적힌 크기를 맞춘다
             p = self.path(r['id'])
             if not os.path.exists(p): store.q('delete from rec where id=?', r['id'])
@@ -53,14 +57,22 @@ class Records:
             if time.time() - r['fl'] > 10 or len(r['buf']) >= 30: self.flush(r)
             return r['id']
 
+    def keep_on(self):
+        try:
+            with open(os.path.join(self.dir, 'on.json.tmp'), 'w') as h: json.dump([[list(k), v] for k, v in self.on.items()], h)
+            os.replace(os.path.join(self.dir, 'on.json.tmp'), os.path.join(self.dir, 'on.json'))
+        except OSError: pass
+
     def start(self, L, who, keep, note):
         for kind, obj in L: self.on[(kind, obj)] = {'who': who, 'keep': keep, 'note': note, 'until': time.time() + 24 * 3600, 'seen': time.time(), 't0': self.on.get((kind, obj), {}).get('t0') or time.time()}; self.open.pop((kind, obj), None)
+        self.keep_on()
 
     def stop(self, L):
         with self.lock:
             for k in L:
                 self.on.pop(k, None); r = self.open.pop(k, None)
                 if r: self.flush(r)
+            self.keep_on()
 
     def one(self, kind, obj, name, who, data, keep, note):
         with self.lock:

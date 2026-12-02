@@ -1332,13 +1332,15 @@ async def col_get(r):
     return J(await off(COL.result, i))
 
 
-async def halt_all():
+async def halt_all(quiet=False):
     """장비에서 도는 것을 모두 멈춘다: 실시간 화면, 캡처, esxtop, 열린 연결."""
     n = {'live': len(LIVE), 'captures': len(C.run)}
-    REC.stop(list(REC.on.keys()))
+    if not quiet: REC.stop(list(REC.on.keys()))      # 꺼질 때(quiet)는 녹화를 남겨 두고, 화면은 다시 켜지면 스스로 다시 연결한다
     for L in list(LIVE.values()):
         for w in list(L):
-            try: await w.send_json({'t': time.time(), 'stopped': 'Stopped in Running Tasks (Stop all)'}); await w.close()
+            try:
+                if not quiet: await w.send_json({'t': time.time(), 'stopped': 'Stopped in Running Tasks (Stop all)'})
+                await w.close()
             except Exception: pass
     for d in C.run.values(): d['stop'] = True
     COL.stop(skip=1)
@@ -1412,7 +1414,7 @@ async def act_post(r):
 
 async def down(app):
     await off(COL.suspend_all)
-    try: await asyncio.wait_for(halt_all(), 40)
+    try: await asyncio.wait_for(halt_all(quiet=True), 40)
     except Exception: pass
     await off(REC.sweep, True)
     if FAB:
