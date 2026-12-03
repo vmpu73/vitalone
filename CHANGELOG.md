@@ -1,5 +1,20 @@
 # 변경 이력
 
+## 1.5.0 (2026-12-03)
+- NSX Manager 여러 대 등록: 크기별 한도(Tiny 1, Small 2, Medium 4, Large 8). 관리 › 통합 › Add › NSX로 추가하고, 추가한 NSX만 바로 동기화. 인벤토리 트리는 NSX마다 루트를 따로 표시하고, Health Check, Changes & Alarms, Timed Collection, State Compare, 알림은 NSX마다 실행한 결과를 합쳐 표시. Path Diagnosis, Find Connections, Traceflow는 Source IP가 속한 NSX를 자동 선택. 첫 NSX의 개체 ID는 그대로라 기존 즐겨찾기, 기록, 알림 규칙 유지
+- vCenter와 NSX 연결 관계: NSX의 Compute Manager 목록을 주소, IP, 인증서 지문으로 맞춰 통합 화면의 Linked vCenters, Linked NSX 열과 트리의 vCenter 루트에 표시. NSX에만 등록된 vCenter(not registered here), 두 NSX에 등록된 vCenter(also in), 연결 없는 vCenter(Not linked to NSX) 구분
+- 그래프 보기 설정(View ▾): 툴팁에 모든 선 또는 가까운 선만 표시, 상위 8개 또는 모든 선, 전체 켜기 · 끄기. 범례 선택으로 선 끄고 켜기, 두 번 선택하면 그 선만 표시, 마우스를 올리면 강조. 선 색을 개체마다 고정
+- 기록 내보내기: 공통 시간 간격에 맞춘 정렬 형식(기본)과 원본 형식 선택. Excel에 Sampling 시트(열별 읽기 간격, 값 수) 추가. 개체마다 읽는 간격이 달라 생기던 빈칸 감소
+- 인벤토리 트리 접기 · 펼치기: 트리가 있는 모든 화면에서 트리 가장자리의 탭으로 접고 펼치며 상태를 기억. Favorites의 객체 추가 버튼도 같은 탭으로 통일
+- 메뉴 6개 그룹 개편(Home, Objects, Live & Collect, Diagnose, Collected Data, Administration), 화면마다 용도 한 줄과 Refresh, Overview 홈, Find Connections, 모든 표에 CSV · Excel 다운로드
+- Running Tasks: 실시간 읽기, 기록, 수집, 캡처는 중지할 때까지 계속되며 선택 중지 · 전체 중지, 연결 수 표시. 어플라이언스를 다시 시작해도 수집과 기록이 이어짐
+- Running Tasks의 Open connections: 세션마다 그 세션을 쓰는 작업과 닫히는 시점(남은 초)을 표시하고, 사용하지 않는 세션을 바로 닫는 Close unused now 추가. NSX를 여러 대 등록한 경우에도 모든 NSX의 연결을 표시하고 잔여 확인
+- Alerts: Email, Syslog, Webhook 전송. Webhook은 형식 선택, 인증 헤더, HMAC 서명, 재시도, 시험 수신
+- Timed Collection: 개체별 메트릭, Findings 시트를 맨 앞에 둔 Excel, 실제 날짜 · 시간 형식
+- Edge: DPDK 코어와 Service 코어 명칭 통일, NSX의 deployment_type으로 Edge VM과 Bare Metal 구분
+- 패킷 필터에 Challenge ACK 추가, Packet Analyzer에서 패킷이 없는 지점도 목록에 표시, 캡처 지점 12개 초과 시 거부와 안내
+- 이름과 시각 표기 정리(LB와 포트 이름에 소속 Edge, 기록 머리에 기간과 삭제 예정일), 한국어 화면 전수 점검 반영
+
 ## 1.4.0 (2026-12-02)
 - VM 화면: Configuration(게스트 OS, VMware Tools, 예약 · 제한 · 공유, Latency Sensitivity, Hot Add, 스냅샷, 스케줄링 · NUMA 고급 설정), Performance(vCenter 최근 5분 지표와 판정, vCenter가 없으면 호스트 esxtop 1회 조회), NUMA, vNIC와 DFW(룰 수 · 연결 수), Events(최근 7일), vmware.log 탭 추가. 판정마다 원인과 조치 안내
 - NUMA: 원인별 분당 이동(지역성 · 부하), Wide VM, 노드별 vCPU:코어 비율, 하이퍼스레딩, 전원 정책, SNC/NPS, 노드별 메모리 균형, 노드 간 지연, VM의 NUMA · CPU 고정 설정, Edge VM과 업링크의 노드 불일치 판정
