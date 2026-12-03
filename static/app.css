@@ -150,3 +150,5 @@ header .tabsx{overflow-x:auto;scrollbar-width:none;flex:0 1 auto;min-width:0}hea
 @media(max-width:1180px){header .gsw{display:none}}
 @media(max-width:1360px){header .logo{width:auto!important;min-width:0!important;flex:none}header .gsw{max-width:180px}}
 .rfb{display:inline-flex;align-items:center;gap:6px}.rfb .i{width:15px;height:15px}
+
+.split{position:relative}.split.col{grid-template-columns:0 0 1fr}.split.col>aside{visibility:hidden;padding:0;border:0}.split.col>.gut{visibility:hidden;pointer-events:none}.stg{position:absolute;top:50%;left:var(--sw,330px);transform:translateY(-50%);z-index:6;width:16px;height:48px;min-height:0!important;padding:0!important;border:1px solid var(--line)!important;border-left:0!important;border-radius:0 4px 4px 0!important;background:var(--card)!important;color:var(--mut)!important;font-size:15px;line-height:1;box-shadow:1px 0 3px rgba(0,0,0,.08)}.stg:hover{color:var(--ac)!important;background:var(--soft)!important}.split.col>.stg{left:0}
