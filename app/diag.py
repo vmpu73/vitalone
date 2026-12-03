@@ -4,6 +4,14 @@ import analyzer, inspect_ as V
 from devices import js, num
 
 
+
+def ipq(v, what):
+    """입력한 IP를 확인한다. 비었거나 틀리면 무엇을 고치면 되는지 알려 준다."""
+    v = (v or '').strip()
+    if not v: raise ValueError('Enter the %s' % what)
+    try: return str(ipa.ip_address(v))
+    except ValueError: raise ValueError('%s is not a valid IP address: %s' % (what, v))
+
 def walk(t):
     for k in ('mgr', 'edges', 'hosts'):
         s = list(t[k])
@@ -297,7 +305,7 @@ def name_rules(f, rows):
 
 def find_sessions(f, q):
     """모든 Active 게이트웨이 인터페이스와 모든 vNIC에서 한 번에 찾는다."""
-    ip = str(ipa.ip_address(q['ip'])); port = str(int(q['port'])) if q.get('port') else ''; seen, jobs = set(), []
+    ip = ipq(q.get('ip'), 'IP address'); port = str(int(q['port'])) if q.get('port') else ''; seen, jobs = set(), []
     dev = set(q['ids'].split(',')) if q.get('ids') else None; scope = []; login = None
     if dev is None:      # 장비를 고르지 않으면 이 IP가 지나는 곳을 스스로 찾는다: VM이면 그 vNIC의 호스트, 그리고 Edge의 게이트웨이 방화벽
         t = f.topo(); z = t.locate(ip); dev = {e['id'] for e in f.tree_['edges'] if not e.get('error')}
@@ -427,7 +435,7 @@ class Topo:
 
 
 def diagnose(f, q):
-    src, dst = str(ipa.ip_address(q['src'].strip())), str(ipa.ip_address(q['dst'].strip())); proto = q.get('proto') or 'tcp'; port = int(q['port']) if q.get('port') else 0
+    src, dst = ipq(q.get('src'), 'Source IP'), ipq(q.get('dst'), 'Destination IP'); proto = q.get('proto') or 'tcp'; port = int(q['port']) if q.get('port') else 0
     if proto not in ('tcp', 'udp', 'icmp') or not 0 <= port <= 65535: raise ValueError('Invalid protocol or port')
     t = f.topo(); A, B0 = t.locate(src), t.locate(dst); hops, chk, pts = [], [], []
     jobs, bg = [], cf.ThreadPoolExecutor(8)
@@ -591,7 +599,7 @@ TFC = {'PHYS': 'Physical NIC', 'LR': 'Router (Tier-0/Tier-1)', 'LS': 'Segment', 
 
 
 def traceflow(f, q):
-    src, dst = str(ipa.ip_address(q['src'].strip())), str(ipa.ip_address(q['dst'].strip())); t = f.topo(); A, B = t.locate(src), t.locate(dst); proto = q.get('proto', 'tcp')
+    src, dst = ipq(q.get('src'), 'Source IP'), ipq(q.get('dst'), 'Destination IP'); t = f.topo(); A, B = t.locate(src), t.locate(dst); proto = q.get('proto', 'tcp')
     if not A.get('port'): raise ValueError('The source IP must belong to a VM on an NSX segment')
     th = {'tcp': {'tcp_header': {'src_port': 40000, 'dst_port': int(q.get('port') or 80), 'tcp_flags': 2}}, 'udp': {'udp_header': {'src_port': 40000, 'dst_port': int(q.get('port') or 53)}}, 'icmp': {'icmp_echo_request_header': {'id': 1, 'sequence': 1}}}[proto]
     mac = B['mac'] if B.get('mac') and B.get('seg') and B['seg'] == A.get('seg') else A.get('gwmac', '02:50:56:56:44:52'); tid = 'nsx-ts-' + secrets.token_hex(6); p = '/policy/api/v1/infra/traceflows/' + tid

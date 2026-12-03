@@ -169,10 +169,19 @@ class VC:
 
 
     def events(self, a, b, depth=0):
-        """시각 a~b의 이벤트. 로그인 기록은 빼고, 한 번에 받을 수 있는 수를 넘으면 시간을 나눠 읽는다."""
+        """시각 a~b의 이벤트. 로그인 기록은 뺀다. 이벤트 수집기로 1,000건씩 끝까지 읽는다(QueryEvents는 1,000건에서 잘린다)."""
         z = lambda t: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
-        r = self.call('QueryEvents', ('EventManager', 'EventManager'), '<filter><time><beginTime>%s</beginTime><endTime>%s</endTime></time></filter>' % (z(a), z(b)))
-        if len(r) >= 1000 and depth < 5 and b - a > 20: m = (a + b) / 2; return self.events(a, m, depth + 1) + self.events(m, b, depth + 1)
+        flt = '<filter><time><beginTime>%s</beginTime><endTime>%s</endTime></time></filter>' % (z(a), z(b)); r = []
+        col = self.call('CreateCollectorForEvents', ('EventManager', 'EventManager'), flt).findtext('returnval')
+        try:
+            self.call('RewindCollector', ('EventHistoryCollector', col))
+            while True:
+                pg = list(self.call('ReadNextEvents', ('EventHistoryCollector', col), '<maxCount>1000</maxCount>')); r += pg
+                if len(pg) < 1000: break
+                if len(r) >= 100000: self.cut = getattr(self, 'cut', 0) + 1; break     # 비정상적으로 많으면 멈춘다(화면에 표시)
+        finally:
+            try: self.call('DestroyCollector', ('EventHistoryCollector', col))
+            except Exception: pass
         o, X = [], '{http://www.w3.org/2001/XMLSchema-instance}type'
         for e in r:
             k = e.get(X) or ''; m = e.findtext('fullFormattedMessage') or ''

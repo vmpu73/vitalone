@@ -1006,7 +1006,9 @@ async def changes(r):
     """최근 변경과 알람 — vCenter 이벤트, NSX 설정 변경, NSX 알람, 이 프로그램의 작업을 한 시간축으로 모은다."""
     f = await ready(); mn = min(10080, max(5, int(r.query.get('min', 60)))); now = time.time(); a = now - mn * 60; out, err = [], []; own = r.query.get('own') == '1'; me_ = myips(); hid = [0]
     def vc(i, v):
-        for e in v.events(a, now + 5):
+        v.cut = 0; E = v.events(a, now + 5)
+        if v.cut: err.append('vCenter %s: more than 100,000 events in this range; only the oldest 100,000 are shown. Choose a shorter range' % (v.c.get('name') or v.c['addr']))
+        for e in E:
             x = e['k'].lower(); sev = 'bad' if 'problem' in x or 'error' in e['s'] or 'lost' in x or 'disconnected' in x or 'fail' in x else 'warn' if 'alarm' in x or 'warning' in e['s'] else 'info'
             if not own and re.search(r'ssh|shell|logged (in|out)|login|logout', e['m'], re.I) and any(ip in e['m'] for ip in me_): hid[0] += 1; continue      # VitalOne 이 장비에 로그인한 기록
             out.append({'t': calendar.timegm(time.strptime(e['t'], '%Y-%m-%dT%H:%M:%S')), 'src': 'vCenter', 'sev': sev, 'kind': 'Alarm' if 'alarm' in x else 'Event' if x.startswith(('esx.', 'com.')) or 'eventex' in x else 'Change', 'obj': e['o'], 'raw': 1, 'msg': e['m'], 'who': e['u']})
@@ -1030,12 +1032,12 @@ async def changes(r):
     def app_():
         if not own: hid[0] += S.q('select count(*) n from audit where t>? and what!=?', a, 'login')[0]['n']; return
         for x in S.q('select * from audit where t>? order by t desc limit 300', a):
-            if x['what'] not in ('login',): out.append({'t': x['t'], 'src': 'VitalOne', 'sev': 'info', 'kind': 'Action', 'obj': '', 'msg': x['what'] + '  ' + adet(x['detail']), 'who': x['who']})
+            if x['what'] not in ('login',): out.append({'t': x['t'], 'src': 'VitalOne', 'sev': 'info', 'kind': 'Action', 'obj': '', 'msg': x['what'] + '  ' + adet(x['detail']), 'aw': x['what'], 'ad': x['detail'], 'who': x['who']})
     def go():
         js_ = [(src(g) + ' change', nsx, (g,)) for g in f.fabs if g.tree_ or g is f.fabs[0]] + [(src(g) + ' alarms', al, (g,)) for g in f.fabs if g.tree_ or g is f.fabs[0]] + [('Action', app_, ())] + [('vCenter ' + v.c['addr'], vc, (i, v)) for i, v in f.vcs.items()]
         for n, j in [(n, f.pool.submit(fn, *k)) for n, fn, k in js_]:
             try: j.result(90)
-            except Exception as e: err.append('%s: %s' % (n, e))
+            except Exception as e: err.append('%s: %s' % (n, str(e) or 'no answer within 90 s. Choose a shorter range'))
         out.sort(key=lambda z: -z['t']); return {'rows': out[:5000], 'total': len(out), 'err': err, 'hidden': hid[0]}
     return J(await off(go))
 
@@ -1364,7 +1366,7 @@ async def users(r):
 
 
 @need('admin')
-async def audit(r): return J(S.q('select * from audit order by t desc limit 200'))
+async def audit(r): return J(S.q('select * from audit order by t desc limit 20000'))    # 보관 기간 안의 전체(설정의 감사 로그 보관 기간). 화면이 쪽으로 나눈다
 
 
 async def index(r): return web.FileResponse(os.path.join(STATIC, 'index.html'))
@@ -1375,6 +1377,11 @@ def make_cert():
     from cryptography.hazmat.primitives import hashes, serialization as se
     from cryptography.hazmat.primitives.asymmetric import ec
     k, c = os.path.join(S.root, 'tls.key'), os.path.join(S.root, 'tls.crt')
+    try:                                                     # 옛 제품 이름으로 만든 자체 서명 인증서는 새 이름으로 다시 만든다(고객이 넣은 인증서는 그대로)
+        o = x509.load_pem_x509_certificate(open(c, 'rb').read())
+        if o.subject == o.issuer and o.subject.rfc4514_string() == 'CN=nsx-troubleshooter':
+            for z in (c, k): os.replace(z, z + '.old')
+    except (OSError, ValueError): pass
     if not os.path.exists(c):
         key = ec.generate_private_key(ec.SECP256R1()); n = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, 'VitalOne ' + socket.gethostname())]); now = datetime.datetime.now(datetime.timezone.utc)
         crt = x509.CertificateBuilder().subject_name(n).issuer_name(n).public_key(key.public_key()).serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=820)).add_extension(x509.SubjectAlternativeName([x509.DNSName('nsx-troubleshooter')]), False).sign(key, hashes.SHA256())

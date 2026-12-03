@@ -49,7 +49,7 @@ class Captures:
             if not x or x['kind'] not in ('lif', 'pport', 'vmnic', 'vmk', 'vnic'): raise ValueError('This object cannot be captured')
             if x['kind'] == 'vnic' and stage in ('pre', 'post') and not x.get('filter'): raise ValueError('%s has no DFW filter' % x.get('vm'))
             if x['kind'] in ('lif', 'pport') and int(x['ver'].split('.')[0]) >= 9: raise ValueError('Capture on NSX %s Edge is not verified with this method (tcpdump crashes on 9.1.1)' % x['ver'])
-            nm = {'lif': '%s / %s / %s' % (x.get('edge_name'), x.get('router'), x['name']), 'pport': '%s / %s' % (x.get('edge'), x['name']), 'vnic': '%s.%s' % (x.get('vm'), x['name'])}.get(x['kind'], '%s / %s' % (x.get('host_name'), x['name']))
+            nm = {'lif': '%s / %s / %s' % (x.get('edge_name'), x.get('router'), x['name']), 'pport': '%s / %s' % (next((e['name'] for e in fab.tree_.get('edges', []) if e.get('ip') == x.get('edge')), x.get('edge')), x['name']), 'vnic': '%s.%s' % (x.get('vm'), x['name'])}.get(x['kind'], '%s / %s' % (x.get('host_name'), x['name']))
             if x['kind'] == 'vnic': nm += {'pre': ' (before DFW)', 'post': ' (after DFW)'}.get(stage, ' (switch port)')
             warn = '%s on this Edge is Standby. There may be no traffic' % x['router'] if x['kind'] == 'lif' and x['ha'] == 'Standby' else ''
             pts.append({'id': i, 'name': nm, 'expr': check_expr(pe) if pe else expr, 'state': 'starting', 'bytes': 0, 'pkts': 0, 'warn': warn, 'edge': x.get('edge'), 'dev': x.get('edge') or x.get('host'), 'base': base, 'stage': stage, '_x': x, '_stage': stage})

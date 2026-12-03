@@ -60,11 +60,12 @@ def read(f, ids):
         elif p == 'ds' and path.count(':') == 1: vc.setdefault((path.split(':')[0], 'Datastore'), []).append({'id': i, 'mo': path.split(':')[1]})
         elif p == 'lbs' and any(z['path'] == path for z in raw.get('lbs', [])): lbs.setdefault(path, []).append(i)
         elif p == 'vs' and path in vss and vss[path].get('lb_service_path'): lbs.setdefault(vss[path]['lb_service_path'], []).append(i)
+        elif p == 'vs' and path in vss: out[i] = dict(new(), st='unk', err='Not attached to a load balancer, so it has no status')
         elif p == 'pool' and path in pools:
             l = next((v.get('lb_service_path') for v in vss.values() if v.get('pool_path') == path and v.get('lb_service_path')), None)
             if l: lbs.setdefault(l, []).append(i)
             else: out[i] = dict(new(), st='unk', err='Not used by a virtual server')
-        else: out[i] = dict(new(), st='unk', err='No summary values for this object. Use Workspace for live values' if x else 'Not in the inventory')
+        else: out[i] = dict(new(), st='unk', err='No summary values for this object. Open it in Object Browser for live values' if x else 'Not in the inventory')
     def run(i, fn, a):
         o = new()
         try: fn(o, *a)
@@ -97,12 +98,12 @@ def edge(o, f, x):
 
 def mgr(o, f, x):
     s = f.nsx.get('/api/v1/cluster/nodes/%s/status' % x['node']).get('system_status') or {}; v = o['v']
-    if s.get('cpu_cores'): v['CPU load %'] = round(100 * s['load_average'][0] / s['cpu_cores'], 1)
+    if s.get('cpu_cores'): v['CPU load (1 min)/core %'] = round(100 * s['load_average'][0] / s['cpu_cores'], 1)
     if s.get('mem_total'): v['Memory %'] = round(100 * s['mem_used'] / s['mem_total'], 1)
     d = [100 * z['used'] / z['total'] for z in s.get('file_systems', []) if z.get('total') and z['total'] > 1 << 20 and z.get('mount', '').startswith('/')]
     if d: v['Disk max %'] = round(max(d), 1)
     if not v: raise RuntimeError('NSX Manager returned no values')
-    _up(o, v, 0, ('CPU load %', 100, 200), ('Memory %', 90, 97), ('Disk max %', 80, 90))
+    _up(o, v, 0, ('CPU load (1 min)/core %', 100, 200), ('Memory %', 90, 97), ('Disk max %', 80, 90))
 
 
 def gw(o, f, path, tn):
