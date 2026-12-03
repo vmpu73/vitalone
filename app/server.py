@@ -1483,17 +1483,34 @@ def tf_sweep():
 
 def act_state():
     f = FAB; nm = {x['ip']: x['name'] for x in f.idx.values() if x.get('kind') in ('edge', 'host') and x.get('ip')} if f else {}; now = time.time(); KN = {'edge': 'Edge CLI', 'edge2': 'Edge CLI', 'edgeroot': 'Edge root', 'host': 'ESX root'}
-    conns = [{'dev': nm.get(ip, ip), 'ip': ip, 'kind': KN.get(k, k), 'idle': round(now - s.last), 'busy': s.busy} for (k, ip), s in list(f.conns.items()) if s.t and s.t.is_active()] if f else []
-    if f and f.central and f.central.t and f.central.t.is_active(): conns.append({'dev': 'NSX Manager', 'ip': f.central.host, 'kind': 'Central CLI', 'idle': round(now - f.central.last), 'busy': f.central.busy})
-    if f: conns += [{'dev': v.c.get('name') or v.c['addr'], 'ip': v.c['addr'], 'kind': 'vCenter API', 'idle': round(now - v.last), 'busy': v.busy} for v in f.vcs.values() if v.s]
+    FS = getattr(f, 'fabs', [f]) if f else []                 # NSX를 여러 대 등록하면 NSX마다 연결이 따로 있다
     def nm_(i): x = f.idx.get(i[4:] if i.startswith('top:') else i) if f else None; return (label(x) if x and x.get('kind') in ('lif', 'vnic') else (x or {}).get('name')) or i
+    def dip(i):                                                # 실시간 읽기 대상이 쓰는 장비 IP
+        x = f.idx.get(i[4:] if i.startswith('top:') else i) if f else None
+        if not x: return None
+        if x.get('kind') in ('edge', 'host'): return x.get('ip')
+        h = x.get('host'); return x.get('edge') or x.get('edge_ip') or x.get('host_ip') or ((f.idx.get(h) or {}).get('ip') if isinstance(h, str) else None)
+    keep = {}                                                  # 장비 IP -> 그 연결을 쓰는 실행 중 작업
+    for i in LIVE: ip = dip(i); ip and keep.setdefault(ip, []).append(['esxtop' if i.startswith('top:') else 'Live values', nm_(i)])
+    for (e, u) in core_live(): ip = dip(e); ip and keep.setdefault(ip, []).append(['Edge Cores', nm_(e)])
+    for d in list(COL.run.values()):
+        for o in d['objs']: ip = dip(o.get('id', '')); ip and keep.setdefault(ip, []).append(['Timed collection', o['name']])
+    idle_s = sett()['idle_s']
+    def row(dev, ip, kind, s, busy):
+        idle = round(now - s.last); u = keep.get(ip, [])
+        return {'dev': dev, 'ip': ip, 'kind': kind, 'idle': idle, 'busy': busy, 'by': u, 'left': None if busy or u else max(0, idle_s - idle)}
+    conns = []
+    for g in FS:
+        conns += [row(nm.get(ip, ip), ip, KN.get(k, k), s, s.busy) for (k, ip), s in list(g.conns.items()) if s.t and s.t.is_active()]
+        if g.central and g.central.t and g.central.t.is_active(): conns.append(row('NSX Manager', g.central.host, 'Central CLI', g.central, g.central.busy))
+    if f: conns += [row(v.c.get('name') or v.c['addr'], v.c['addr'], 'vCenter API', v, v.busy) for v in f.vcs.values() if v.s]
     live = [{'id': 'live:' + i, 'name': nm_(i), 'kind': 'esxtop' if i.startswith('top:') else 'Live values', 'viewers': len(w), 'who': WHO.get(i, ''), 'since': SINCE.get(i), 'rec': (('top', i[4:]) if i.startswith('top:') else ('live', i)) in REC.on} for i, w in LIVE.items()]
     live += [{'id': 'core:%s|%s' % (e, u), 'name': nm_(e), 'kind': 'Edge Cores', 'viewers': 1, 'who': u, 'since': v['since'], 'rec': ('core', e) in REC.on} for (e, u), v in core_live().items()]
     live += [{'id': 'col:' + d['id'], 'name': ', '.join(o['name'] for o in d['objs']), 'kind': 'Timed collection', 'viewers': 0, 'who': d['who'], 'since': d['t'], 'rec': True} for d in list(COL.run.values())]
     caps = [{'id': d['id'], 'who': d['who'], 'points': len(d['points']), 'left': max(0, round(d['t'] + d['secs'] - now)), 'since': d['t']} for d in C.run.values()]
     jobs = [dict(j, name=nm.get(j['dev'], j['dev'])) for j in JOBS.rows()]
     spans = [{'dev': nm.get(x['edge'], x['edge']), 'sid': x['sid']} for x in S.q('select * from span')]
-    return {'conns': conns, 'live': live, 'caps': caps, 'jobs': jobs, 'spans': spans, 'sync': SY['run'], 'idle_s': sett()['idle_s'], 'live_min': sett()['live_min']}
+    return {'conns': conns, 'live': live, 'caps': caps, 'jobs': jobs, 'spans': spans, 'sync': SY['run'], 'idle_s': idle_s, 'live_min': sett()['live_min']}
 
 
 @need('viewer')
@@ -1518,10 +1535,21 @@ async def act_post(r):
             elif k.startswith('col:'): COL.stop(k[4:]); n += 1
             elif k.startswith('cap:') and k[4:] in C.run: C.run[k[4:]]['stop'] = True; n += 1
         S.audit(r['u']['name'], 'activity.stop', n=n); return J({'stopped': n, 'state': act_state()})
+    elif b.get('action') == 'close_idle':                     # 지금 아무 작업도 쓰지 않는 연결을 자동 종료 시간을 기다리지 않고 닫는다
+        busy_ip = {c['ip'] for c in act_state()['conns'] if c['by']}
+        def shut():
+            n = 0
+            for g in getattr(f, 'fabs', [f]):
+                for (k, ip), c in list(g.conns.items()) + ([(('central', g.central.host), g.central)] if g.central else []):
+                    if c.t and c.t.is_active() and not c.busy and ip not in busy_ip: c.close(); n += 1
+            for v in f.vcs.values():
+                if v.s and not v.busy: v.close(); n += 1
+            return n
+        n = await off(shut); S.audit(r['u']['name'], 'activity.close_idle', n=n); return J({'closed': n, 'state': act_state()})
     elif b.get('action') != 'verify': raise ValueError('Unknown action')
     def chk():
         out = JOBS.sweep(); devs = []
-        for (k, ip), s in list(f.conns.items()):                    # 지금 root로 닿는 장비는 표식 프로세스가 없는지 직접 본다
+        for (k, ip), s in [z for g in getattr(f, 'fabs', [f]) for z in list(g.conns.items())]:   # 지금 root로 닿는 장비는 표식 프로세스가 없는지 직접 본다(NSX마다)
             if k in ('host', 'edgeroot') and s.t and s.t.is_active() and not JOBS.live:
                 try: devs.append(JOBS.verify(ip, k))
                 except Exception as e: devs.append({'dev': ip, 'error': str(e)})
