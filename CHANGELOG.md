@@ -14,6 +14,7 @@
 - Edge: DPDK 코어와 Service 코어 명칭 통일, NSX의 deployment_type으로 Edge VM과 Bare Metal 구분
 - Packet Capture: 트리에서 Capture points로 끌어 놓기. Edge나 호스트는 물리 포트, 게이트웨이는 인터페이스를 추가하고 12개를 넘으면 이유 표시
 - 패킷 필터에 Challenge ACK 추가, Packet Analyzer에서 패킷이 없는 지점도 목록에 표시, 캡처 지점 12개 초과 시 거부와 안내
+- 시연 전 전수 점검 반영: Changes & Alarms가 긴 기간에도 vCenter 이벤트를 빠짐없이 읽음(vCenter Event History Collector), 한국어 화면의 진단 결과 번역과 줄마다 로그인 버튼 하나, Edge CLI에서 장비 이름을 입력해도 명령 유지, 캡처 지점이 없을 때 이유와 다음 할 일, 화면 아래쪽 메뉴가 위로 열림, Audit Log 전체 표시와 동작 이름 정리, 같은 메뉴를 다시 선택하면 목록으로 이동, Object Browser에 끌어 놓으면 해당 개체 열기, Packet Analyzer 빠른 필터 전환 방식과 16진수 줄 표시, Traceflow · Path Diagnosis 입력 확인, 즐겨찾기 범위에서 전체 인벤토리 검색, 화면 고정 메뉴 이름(Pinned pages), 자체 서명 인증서 이름을 VitalOne으로 변경
 - 이름과 시각 표기 정리(LB와 포트 이름에 소속 Edge, 기록 머리에 기간과 삭제 예정일), 한국어 화면 전수 점검 반영
 
 ## 1.4.0 (2026-12-02)
