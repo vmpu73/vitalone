@@ -12,6 +12,7 @@
 - Alerts: Email, Syslog, Webhook 전송. Webhook은 형식 선택, 인증 헤더, HMAC 서명, 재시도, 시험 수신
 - Timed Collection: 개체별 메트릭, Findings 시트를 맨 앞에 둔 Excel, 실제 날짜 · 시간 형식
 - Edge: DPDK 코어와 Service 코어 명칭 통일, NSX의 deployment_type으로 Edge VM과 Bare Metal 구분
+- Packet Capture: 트리에서 Capture points로 끌어 놓기. Edge나 호스트는 물리 포트, 게이트웨이는 인터페이스를 추가하고 12개를 넘으면 이유 표시
 - 패킷 필터에 Challenge ACK 추가, Packet Analyzer에서 패킷이 없는 지점도 목록에 표시, 캡처 지점 12개 초과 시 거부와 안내
 - 이름과 시각 표기 정리(LB와 포트 이름에 소속 Edge, 기록 머리에 기간과 삭제 예정일), 한국어 화면 전수 점검 반영
 
