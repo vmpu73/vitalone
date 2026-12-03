@@ -2,7 +2,7 @@
 
 ## 1.5.0 (2026-12-03)
 - NSX Manager 여러 대 등록: 크기별 한도(Tiny 1, Small 2, Medium 4, Large 8). 관리 › 통합 › Add › NSX로 추가하고, 추가한 NSX만 바로 동기화. 인벤토리 트리는 NSX마다 루트를 따로 표시하고, Health Check, Changes & Alarms, Timed Collection, State Compare, 알림은 NSX마다 실행한 결과를 합쳐 표시. Path Diagnosis, Find Connections, Traceflow는 Source IP가 속한 NSX를 자동 선택. 첫 NSX의 개체 ID는 그대로라 기존 즐겨찾기, 기록, 알림 규칙 유지
-- vCenter와 NSX 연결 관계: NSX의 Compute Manager 목록을 주소, IP, 인증서 지문으로 맞춰 통합 화면의 Linked vCenters, Linked NSX 열과 트리의 vCenter 루트에 표시. NSX에만 등록된 vCenter(not registered here), 두 NSX에 등록된 vCenter(also in), 연결 없는 vCenter(Not linked to NSX) 구분
+- vCenter와 NSX 연결 관계: NSX의 Compute Manager 목록을 주소, IP, Certificate Thumbprint으로 맞춰 통합 화면의 Linked vCenters, Linked NSX 열과 트리의 vCenter 루트에 표시. NSX에만 등록된 vCenter(not registered here), 두 NSX에 등록된 vCenter(also in), 연결 없는 vCenter(Not linked to NSX) 구분
 - 그래프 보기 설정(View ▾): 툴팁에 모든 선 또는 가까운 선만 표시, 상위 8개 또는 모든 선, 전체 켜기 · 끄기. 범례 선택으로 선 끄고 켜기, 두 번 선택하면 그 선만 표시, 마우스를 올리면 강조. 선 색을 개체마다 고정
 - 기록 내보내기: 공통 시간 간격에 맞춘 정렬 형식(기본)과 원본 형식 선택. Excel에 Sampling 시트(열별 읽기 간격, 값 수) 추가. 개체마다 읽는 간격이 달라 생기던 빈칸 감소
 - 인벤토리 트리 접기 · 펼치기: 트리가 있는 모든 화면에서 트리 가장자리의 탭으로 접고 펼치며 상태를 기억. Favorites의 객체 추가 버튼도 같은 탭으로 통일
@@ -53,7 +53,7 @@
 - 변경과 알람, 상태 비교, 라이브 보드(임계값 알림), 실시간 로그, 세그먼트 · 가상 서버 · Pool · NAT 목록 추가
 - T1, 세그먼트, LB가 많아도 Edge당 명령 6개로 목록을 읽음
 - 화면 전체를 새로 구성: 대시보드, 위쪽 탭과 묶음 메뉴, 전체 검색, 화면마다 사용법
-- 관리 › 통합: 계정 추가, 연결 검증, 인증서 지문 확인, 수집 시작과 중지. NSX Manager와 vCenter(여러 대)만 등록하면 Edge, 호스트, VM을 자동으로 찾음
+- 관리 › 통합: 계정 추가, 연결 검증, Certificate Thumbprint 확인, 수집 시작과 중지. NSX Manager와 vCenter(여러 대)만 등록하면 Edge, 호스트, VM을 자동으로 찾음
 - Edge는 직접 CLI로 읽고, 로그인할 수 없으면 NSX Manager 경유 CLI로 읽음. 장비 암호는 실행할 때 입력 가능(저장하지 않음)
 - 전체 목록(열별 거르기, CSV), 자동 완성 검색, Edge 코어(DPDK 코어와 서비스 코어, 프로세스 구분), Edge 명령(get만) 추가
 - 메뉴, 목록 칸, 표의 열 폭을 끌어서 조절
