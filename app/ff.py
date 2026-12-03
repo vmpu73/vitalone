@@ -19,8 +19,9 @@ def detect():
 
 
 KEY = detect()
-L = dict(zip(K, F[KEY]), key=KEY)
-ALL = [dict(zip(K, v), key=k) for k, v in F.items()]
+NSXS = {'tiny': 1, 'small': 2, 'medium': 4, 'large': 8}      # 크기마다 등록할 수 있는 NSX Manager(인스턴스) 수
+L = dict(zip(K, F[KEY]), key=KEY, nsx=NSXS[KEY])
+ALL = [dict(zip(K, v), key=k, nsx=NSXS[k]) for k, v in F.items()]
 
 
 def check(c):

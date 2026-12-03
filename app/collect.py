@@ -73,7 +73,7 @@ class Collect:
                 k0 += 1; d['now'] = '%s (%d of %d)' % (x['name'] if y is x else '%s / %s' % (x['name'], y['name']), k0, tot)
                 for k, t, fn in inspect_.VIEWS.get(y['kind'], []):
                     if not cmpstate.wanted(y['kind'], k) or y['kind'] == 'sr' and k == 'bgp' and y.get('rtype') != 'T0' or y['kind'] == 'lb' and y.get('ha') != 'Active': continue
-                    try: v = fn(f, y); d['calls'] += 1
+                    try: v = fn(f.of(y) if hasattr(f, 'of') else f, y); d['calls'] += 1
                     except Exception as e: v = {'cols': ['Error'], 'rows': [[str(e)]]}
                     o['%s › %s%s' % (x['name'], '' if y is x else y['name'] + ' › ', t)] = {'kind': y['kind'], 'k': k, 'raw': v['raw'].splitlines()} if 'raw' in v else {'kind': y['kind'], 'k': k, 'cols': v['cols'], 'rows': [[c.get('v') if isinstance(c, dict) else c for c in w] for w in v['rows']]}
         if o:
