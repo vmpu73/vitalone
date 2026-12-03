@@ -305,17 +305,24 @@ async def alerts_post(r):
 async def notify_get(r):
     c = json.loads(json.dumps(S.get('notify') or {}))
     if (c.get('smtp') or {}).get('pwe'): c['smtp'].pop('pwe'); c['smtp']['has_pw'] = True
+    w = c.get('webhook') or {}
+    for k in ('token', 'secret'):
+        if w.pop(k + 'e', None): w['has_' + k] = True
     return J(c)
 
 
 @need('admin')
 async def notify_post(r):
     b = await r.json(); c = S.get('notify') or {}
-    if b.get('test'): return J({'result': await off(ALR.send, 'Test message from VitalOne. If you can read this, alert delivery works.') or 'No delivery is set up'})
+    if b.get('test'): return J({'result': await off(ALR.send, 'Test message from VitalOne. If you can read this, alert delivery works.', None, 'test', None, b['test'] if b['test'] in ('smtp', 'syslog', 'webhook') else None) or 'No delivery is set up'})
     for k in ('smtp', 'syslog', 'webhook'):
         if k in b:
-            v = {x: str(y)[:500] for x, y in (b[k] or {}).items() if x in ('host', 'port', 'security', 'user', 'password', 'from', 'to', 'proto', 'url', 'insecure')}
+            v = {x: str(y)[:500] for x, y in (b[k] or {}).items() if x in ('host', 'port', 'security', 'user', 'password', 'from', 'to', 'proto', 'url', 'insecure', 'format', 'header', 'token', 'secret', 'link')}
             if k == 'smtp': pw = v.pop('password', ''); v['pwe'] = S.f.encrypt(pw.encode()).decode() if pw else (c.get('smtp') or {}).get('pwe', '')
+            if k == 'webhook':
+                if v.get('url') and not re.match(r'^https?://', v['url']): raise ValueError('The webhook URL must start with http:// or https://')
+                for z in ('token', 'secret'):      # 비워 두면 저장된 값을 유지, \"-\" 이면 지운다
+                    t = v.pop(z, ''); v[z + 'e'] = '' if t == '-' else S.f.encrypt(t.encode()).decode() if t else (c.get('webhook') or {}).get(z + 'e', '')
             c[k] = v
     S.put('notify', c); S.audit(r['u']['name'], 'alert.delivery', smtp=bool((c.get('smtp') or {}).get('host')), syslog=bool((c.get('syslog') or {}).get('host')), webhook=bool((c.get('webhook') or {}).get('url'))); return J({'ok': 1})
 
@@ -376,6 +383,7 @@ async def sessions(r):
         n = {}
         for s in hit: ip = s[k].rsplit(':', 1)[0]; n[ip] = n.get(ip, 0) + 1
         return sorted(n.items(), key=lambda z: -z[1])[:10]
+    await off(diag.name_rules, fab(), hit[:1000])
     return J({'total': len(rows), 'match': len(hit), 'rows': hit[:1000], 'top_src': top('src'), 'top_dst': top('dst')})
 
 
@@ -933,7 +941,7 @@ async def changes(r):
         for e in v.events(a, now + 5):
             x = e['k'].lower(); sev = 'bad' if 'problem' in x or 'error' in e['s'] or 'lost' in x or 'disconnected' in x or 'fail' in x else 'warn' if 'alarm' in x or 'warning' in e['s'] else 'info'
             if not own and re.search(r'ssh|shell|logged (in|out)|login|logout', e['m'], re.I) and any(ip in e['m'] for ip in me_): hid[0] += 1; continue      # VitalOne 이 장비에 로그인한 기록
-            out.append({'t': calendar.timegm(time.strptime(e['t'], '%Y-%m-%dT%H:%M:%S')), 'src': 'vCenter', 'sev': sev, 'kind': 'Alarm' if 'alarm' in x else 'Event' if x.startswith(('esx.', 'com.')) or 'eventex' in x else 'Change', 'obj': e['o'], 'msg': e['m'], 'who': e['u']})
+            out.append({'t': calendar.timegm(time.strptime(e['t'], '%Y-%m-%dT%H:%M:%S')), 'src': 'vCenter', 'sev': sev, 'kind': 'Alarm' if 'alarm' in x else 'Event' if x.startswith(('esx.', 'com.')) or 'eventex' in x else 'Change', 'obj': e['o'], 'raw': 1, 'msg': e['m'], 'who': e['u']})
     def nsx():
         for x in f.nsx.get('/policy/api/v1/search/query', params={'query': '_last_modified_time:[%d TO *]' % (a * 1000), 'page_size': 500, 'sort_by': '_last_modified_time', 'sort_ascending': 'false'}).get('results', []):
             k = x.get('resource_type', '')
@@ -947,8 +955,9 @@ async def changes(r):
             if k not in seen: seen.add(k); L.append(x)
         for x in L:
             t0_ = (x.get('last_reported_time') or x.get('_last_modified_time') or 0) / 1000
-            if t0_ < a: x = dict(x, summary='Still open, first reported %s UTC. %s' % (time.strftime('%Y-%m-%d %H:%M', time.gmtime(t0_)), x.get('summary') or x.get('description', ''))); t0_ = a
-            out.append({'t': t0_, 'src': 'NSX', 'sev': 'ok' if x.get('status') == 'RESOLVED' else 'bad' if x.get('severity') in ('CRITICAL', 'HIGH') else 'warn', 'kind': 'Alarm', 'obj': x.get('node_display_name') or x.get('entity_id', ''), 'msg': '%s — %s%s' % (x.get('event_type_display_name') or x.get('event_type'), x.get('summary') or x.get('description', ''), ' (resolved)' if x.get('status') == 'RESOLVED' else ''), 'who': ''})
+            pre = ''
+            if t0_ < a: pre = 'Still open, first reported %s UTC.' % time.strftime('%Y-%m-%d %H:%M', time.gmtime(t0_)); t0_ = a
+            out.append({'t': t0_, 'src': 'NSX', 'sev': 'ok' if x.get('status') == 'RESOLVED' else 'bad' if x.get('severity') in ('CRITICAL', 'HIGH') else 'warn', 'kind': 'Alarm', 'obj': inspect_._nn(f, x.get('node_display_name') or x.get('entity_id', '')), 'pre': pre, 'raw': 1, 'msg': '%s — %s%s' % (x.get('event_type_display_name') or x.get('event_type'), inspect_._un(f, x.get('summary') or x.get('description', '')), ' (resolved)' if x.get('status') == 'RESOLVED' else ''), 'who': ''})
     def app_():
         if not own: hid[0] += S.q('select count(*) n from audit where t>? and what!=?', a, 'login')[0]['n']; return
         for x in S.q('select * from audit where t>? order by t desc limit 300', a):
@@ -1115,12 +1124,14 @@ def dsize(p): return sum(os.path.getsize(os.path.join(a, f)) for a, _, fs in os.
 async def data_get(r):
     def go():
         st = sett(); u = shutil.disk_usage(S.root); q = lambda s: S.q(s)[0]
+        o = q('select count(*) n, min(t) o from coll')
         c, e, a = q('select count(*) n, min(t) o from cap'), q('select count(*) n, min(t0) o, coalesce(sum(bytes),0) b from rec'), q('select count(*) n, min(t) o from audit')
         sf = [os.path.join(SDIR, x) for x in os.listdir(SDIR) if x.endswith('.json')]
         return {'free': u.free, 'total': u.total, 'rows': [
             {'k': 'cap', 'n': c['n'], 'bytes': dsize(C.dir), 'old': c['o'], 'days': st['keep_days'], 'max': st['keep'], 'cap': 8 << 30},
             {'k': 'rec', 'n': e['n'], 'bytes': e['b'], 'old': e['o'], 'days': st['rec_days'], 'cap': REC.quota()},
             {'k': 'state', 'n': len(sf), 'bytes': sum(map(os.path.getsize, sf)), 'old': min(map(os.path.getmtime, sf)) if sf else None, 'max': 50},
+            {'k': 'coll', 'n': o['n'], 'bytes': dsize(COL.dir), 'old': o['o'], 'each': 1},
             {'k': 'audit', 'n': a['n'], 'bytes': None, 'old': a['o'], 'days': st['audit_days']}]}
     return J(await off(go))
 
@@ -1137,6 +1148,7 @@ async def data_post(r):
                 p = os.path.join(SDIR, x)
                 if x.endswith('.json') and os.path.getmtime(p) < t: os.unlink(p); n += 1
             return n
+        if k == 'coll': i = [x['id'] for x in S.q("select id from coll where t<? and state!='running'", t)]; COL.delete(i); return len(i)
         if k == 'audit':
             if d < 30: raise ValueError('Audit log entries from the last 30 days cannot be deleted')
             n = S.q('select count(*) n from audit where t<?', t)[0]['n']; S.q('delete from audit where t<?', t); return n
@@ -1295,7 +1307,7 @@ def make_cert():
     from cryptography.hazmat.primitives.asymmetric import ec
     k, c = os.path.join(S.root, 'tls.key'), os.path.join(S.root, 'tls.crt')
     if not os.path.exists(c):
-        key = ec.generate_private_key(ec.SECP256R1()); n = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, 'nsx-troubleshooter')]); now = datetime.datetime.now(datetime.timezone.utc)
+        key = ec.generate_private_key(ec.SECP256R1()); n = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, 'VitalOne ' + socket.gethostname())]); now = datetime.datetime.now(datetime.timezone.utc)
         crt = x509.CertificateBuilder().subject_name(n).issuer_name(n).public_key(key.public_key()).serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=820)).add_extension(x509.SubjectAlternativeName([x509.DNSName('nsx-troubleshooter')]), False).sign(key, hashes.SHA256())
         fd = os.open(k, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); os.write(fd, key.private_bytes(se.Encoding.PEM, se.PrivateFormat.PKCS8, se.NoEncryption())); os.close(fd)
         open(c, 'wb').write(crt.public_bytes(se.Encoding.PEM))
@@ -1321,6 +1333,10 @@ def notify_conf():
     if m.get('pwe'):
         try: m['password'] = S.f.decrypt(m['pwe'].encode()).decode()
         except Exception: m['password'] = ''
+    w = c.get('webhook') or {}
+    for z in ('token', 'secret'):
+        try: w[z] = S.f.decrypt(w[z + 'e'].encode()).decode() if w.get(z + 'e') else ''
+        except Exception: w[z] = ''
     return c
 
 
@@ -1441,7 +1457,7 @@ async def act_post(r):
                 except Exception as e: devs.append({'dev': ip, 'error': str(e)})
         sp = C.cleanup_stale(); return out, devs, len(sp)
     rep['jobs'], rep['devices'], rep['spans'] = await off(chk); rep['traceflows'] = await off(tf_sweep)
-    if b.get('action') == 'stop': await off(f.reap, -1, True)
+    if b.get('action') == 'stop': n0 = f.opened(); await off(f.reap, -1, True); rep['closed'] = max(0, n0 - f.opened())
     S.audit(r['u']['name'], 'activity.' + b['action'], **{k: (len(v) if isinstance(v, list) else v) for k, v in rep.items()}); rep['state'] = act_state(); return J(rep)
 
 

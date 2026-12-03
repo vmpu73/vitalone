@@ -420,6 +420,9 @@ class Fabric:
             base = {'name': n['display_name'], 'ip': ip, 'node': n['id'], 'children': []}
             try:
                 if d.get('resource_type') == 'EdgeNode':
+                    dt = d.get('deployment_type') or ''      # VIRTUAL_MACHINE = Edge VM, PHYSICAL_MACHINE = Bare Metal Edge
+                    base['etype'] = 'Bare Metal' if dt == 'PHYSICAL_MACHINE' else 'VM' if dt == 'VIRTUAL_MACHINE' else ''
+                    if base['etype'] == 'VM': base['size'] = ((d.get('deployment_config') or {}).get('form_factor') or '').title()
                     base['cluster'] = self.ecl.get(n['id'], ''); base['via'], base['why'] = self.route(ip, n['id']); return self._edge(base)
                 if d.get('resource_type') != 'HostNode': return None
                 try:
@@ -505,7 +508,7 @@ class Fabric:
             s = own.get(p.get('lrouter'))
             if not s or p.get('ptype') in ('cpu', 'blackhole', 'loopback') or not p.get('name') or not UUID.match(p.get('ifuuid', '')): continue
             a = p.get('ipns') or p.get('ips') or ['']; r = sr[s]
-            ports.setdefault(s, []).append({'id': 'lif:%s:%s' % (b['node'], p['ifuuid']), 'kind': 'lif', 'name': p['name'], 'ptype': p['ptype'], 'router': nm.get(p['lrouter'], ''), 'ip': a[0] if isinstance(a, list) else '', 'edge': ip, 'lif': p['ifuuid'], 'sr': s, 'ha': r['ha'], 'gfw': p['ifuuid'] in fw, 'ver': b['version'], 'edge_name': b['name']})
+            ports.setdefault(s, []).append({'id': 'lif:%s:%s' % (b['node'], p['ifuuid']), 'kind': 'lif', 'name': p['name'], 'ptype': p['ptype'], 'router': nm.get(p['lrouter'], ''), 'ip': a[0] if isinstance(a, list) else '', 'edge': ip, 'lif': p['ifuuid'], 'sr': s, 'ha': r['ha'] if p.get('lrouter') == s else 'Distributed', 'sr_ha': r['ha'], 'gfw': p['ifuuid'] in fw, 'ver': b['version'], 'edge_name': b['name']})
         for u, r in sorted(sr.items(), key=lambda z: ('TIER0' not in z[1]['type'], z[1].get('name', ''))):
             b['children'].append({'id': 'sr:%s:%s' % (b['node'], u), 'kind': 'sr', 'name': r.get('name', u), 'rtype': 'T0' if 'TIER0' in r['type'] else 'T1', 'sr': u, 'edge': ip, 'ha': r['ha'], 'children': ports.get(u, [])})
         o = self.cli(ip, 'get load-balancers | json', timeout=120)
@@ -563,7 +566,7 @@ class Fabric:
             if time.time() - pc[0] > 9.5: pc = self.perf[x['ip']] = (time.time(), live('get dataplane perfstats 1'))      # Edge 서비스 코어를 많이 써서 10초에 한 번만
             for q in next((w['CpuStats'] for w in js(pc[1]) if 'CpuStats' in w), []):
                 if not re.match(r'\d', str(q.get('usage'))): continue
-                dp.add(str(q['core'])); g['Core %s %%' % q['core']] = num(q['usage']); g['slowpath Core %s pps' % q['core']] = num(q.get('slowpath'))
+                dp.add(str(q['core'])); g['DPDK core %s %%' % q['core']] = num(q['usage']); g['DPDK core %s slowpath pps' % q['core']] = num(q.get('slowpath'))
             for k in P[0] if P else ():
                 d = [m - n for m, n in zip(P[1].get(k, []), P[0][k])]
                 if k not in dp and sum(d): g['Service core %s %%' % k] = round(100 * (1 - (d[3] + d[4]) / sum(d)), 1)
@@ -643,6 +646,6 @@ class Fabric:
                 m = re.match(r'\S+ (Active|Inactive) (\S+) \S+ (IN|OUT) .*?\([^)]*\) (\S+) -> (\S+) (\d+)\s*(\S+:\S+)?', l)
                 if m:
                     cl = lambda s: re.sub(r':[^()]*\((\d+)\)', r':\1', s); rt = re.search(r'rtt (\d+) retrans (\S+)', l)
-                    out.append({'proto': m.group(2), 'dir': m.group(3).lower(), 'src': cl(m.group(4)), 'dst': cl(m.group(5)), 'rule': '', 'state': m.group(7) or '', 'nat': '', 'rtt': rt.group(1) if rt else '', 'retrans': rt.group(2) if rt else '', 'raw': l})
+                    out.append({'proto': m.group(2), 'dir': m.group(3).lower(), 'src': cl(m.group(4)), 'dst': cl(m.group(5)), 'rule': m.group(6) if m.group(6) != '0' else '', 'state': m.group(7) or '', 'nat': '', 'rtt': rt.group(1) if rt else '', 'retrans': rt.group(2) if rt else '', 'raw': l})
             return out
         raise RuntimeError('Sessions are available on Edge interfaces (GFW) and VM vNICs (DFW)')

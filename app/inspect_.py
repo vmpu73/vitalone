@@ -144,7 +144,28 @@ def dfw_stat(f, x): return R(f.ssh('host', x['host']).run('vsipioctl getfilterst
 def dfw_set(f, x): return R(f.ssh('host', x['host']).run('vsipioctl getaddrsets -f %s' % x['filter'])) if x.get('filter') else R('This vNIC has no DFW filter')
 def vport(f, x): b = '/net/portsets/%s/ports/%s/' % (x['portset'], x['port']); return R(f.ssh('host', x['host']).run(''.join('vsish -e cat %s%s 2>/dev/null; ' % (b, z) for z in ('status', 'stats', 'clientStats', 'vmxnet3/rxSummary', 'vmxnet3/txSummary'))), 'Cumulative')
 def nic(f, x): return R(f.ssh('host', x['host']).run('localcli network nic get -n %s; localcli network nic stats get -n %s; localcli network nic ring current get -n %s; localcli network nic ring preset get -n %s' % ((x['name'],) * 4)), 'Cumulative')
-def alarms(f, x=None): return T(['Severity', 'Feature', 'Alarm', 'Object', 'Details', 'Recommended action'], [[{'!': 'bad' if a.get('severity') in ('CRITICAL', 'HIGH') else 'warn', 'v': a.get('severity')}, a.get('feature_display_name'), a.get('event_type_display_name'), a.get('node_display_name') or a.get('entity_id', ''), a.get('description', ''), a.get('recommended_action', '')] for a in f.nsx.all('/api/v1/alarms?status=OPEN')])
+def _nn(f, v):
+    """알람의 노드 표시가 UUID 이면 인벤토리 이름(nsx01 등)으로 바꾼다"""
+    try:
+        for k in ('mgr', 'edges', 'hosts'):
+            for d in (getattr(f, 'tree_', None) or {}).get(k, []):
+                if v and v in (d.get('node'), d.get('id', '').split(':', 1)[-1], d.get('uuid')): return d['name']
+    except Exception: pass
+    return v
+
+
+def _un(f, t):
+    """알람 설명 안의 노드 UUID 를 이름으로(예: 3ea33a18-… → nsx03)"""
+    try:
+        for k in ('mgr', 'edges', 'hosts'):
+            for d in (getattr(f, 'tree_', None) or {}).get(k, []):
+                u = d.get('node') or ''
+                if u and u in t: t = t.replace(u, d['name'])
+    except Exception: pass
+    return t
+
+
+def alarms(f, x=None): return T(['Severity', 'Feature', 'Alarm', 'Object', 'Details', 'Recommended action'], [[{'!': 'bad' if a.get('severity') in ('CRITICAL', 'HIGH') else 'warn', 'v': a.get('severity')}, a.get('feature_display_name'), a.get('event_type_display_name'), _nn(f, a.get('node_display_name') or a.get('node_id') or a.get('entity_id', '')), {'raw': _un(f, a.get('description', '')), 'v': _un(f, a.get('description', ''))}, {'raw': a.get('recommended_action', ''), 'v': a.get('recommended_action', '')}] for a in f.nsx.all('/api/v1/alarms?status=OPEN')])
 
 
 def mcluster(f, x):

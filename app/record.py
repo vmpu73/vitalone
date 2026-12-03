@@ -10,7 +10,7 @@ def flat(kind, d):
         w = max(d['vm'], key=lambda v: v['rdymax'], default=None); o = {'CPU average %': d['cpu']['avg'], 'CPU busiest core %': d['cpu']['max'], 'Memory used %': d['mem']['used'], 'Balloon MB': d['mem']['balloon'], 'Swap MB': d['mem']['swap'], 'VM max Ready %': w['rdymax'] if w else 0, 'Drop max %': max([max(n['rxd'], n['txd']) for n in d['net']] or [0]), 'Disk latency max ms': max([x['gavg'] for x in d['device']] or [0])}
         for v in sorted(d['vm'], key=lambda v: -v['used'])[:30]: o['VM %s CPU used %%' % v['name']] = v['used']; o['VM %s Ready %%' % v['name']] = v['rdymax']
         return o
-    if kind == 'core': return {**{'DPDK core %s %%' % z['core']: z['usage'] for z in d['dp']}, **{'Service core %s %%' % z['core']: z['usage'] for z in d['svc']}, **{'DPDK slowpath Core %s pps' % z['core']: z['slowpath'] for z in d['dp']}, **{'Service %s %%' % k: v for k, v in (d.get('group') or [])}, **({'Memory used %': d['mem']} if d.get('mem') is not None else {})}
+    if kind == 'core': return {**{'DPDK core %s %%' % z['core']: z['usage'] for z in d['dp']}, **{'Service core %s %%' % z['core']: z['usage'] for z in d['svc']}, **{'DPDK core %s slowpath pps' % z['core']: z['slowpath'] for z in d['dp']}, **{'Service %s %%' % k: v for k, v in (d.get('group') or [])}, **({'Memory used %': d['mem']} if d.get('mem') is not None else {})}
     return {}
 
 

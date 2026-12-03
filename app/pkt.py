@@ -27,7 +27,40 @@ def flt(f):
     return ['-Y', f] if f else []
 
 
-def check(path, f): run(['-r', path, '-c', '1'] + flt(f), 15)
+CHA = 'vitalone.challenge_ack'
+_CA = {}
+
+
+def challenge_acks(path):
+    """RFC 5961 Challenge ACK 를 찾는다(Wireshark 에 전용 필드가 없어 VitalOne 이 계산).
+    같은 연결로 SYN 을 보냈는데 2초 안에 SYN-ACK 가 아닌 ACK(데이터 없음, ack ≠ SYN+1)가 돌아온 경우,
+    RST 를 보냈는데 2초 안에 데이터 없는 ACK 가 돌아온 경우 그 ACK 프레임 번호를 돌려준다."""
+    k = (path, os.path.getmtime(path))
+    if k in _CA: return _CA[k]
+    t = run(['-r', path, '-Y', 'tcp', '-T', 'fields', '-E', 'separator=/t', '-E', 'occurrence=f'] + [x for e in ('frame.number', 'frame.time_epoch', 'ip.src', 'ipv6.src', 'ip.dst', 'ipv6.dst', 'tcp.srcport', 'tcp.dstport', 'tcp.flags.syn', 'tcp.flags.ack', 'tcp.flags.reset', 'tcp.seq_raw', 'tcp.ack_raw', 'tcp.len') for x in ('-e', e)], 120, 256 << 20)
+    last, out = {}, []
+    for l in t.split('\n'):
+        r = l.split('\t')
+        if len(r) < 14 or not r[0]: continue
+        try: n, ts, src, dst, sp, dp = int(r[0]), float(r[1]), r[2] or r[3], r[4] or r[5], r[6], r[7]; syn, ack, rst = r[8] in ('1', 'True'), r[9] in ('1', 'True'), r[10] in ('1', 'True'); seq, an, ln = int(r[11] or 0), int(r[12] or 0), int(r[13] or 0)
+        except ValueError: continue
+        me, peer = (src, sp, dst, dp), (dst, dp, src, sp)
+        p_ = last.pop(peer, None)          # 상대의 첫 응답만 본다
+        if p_ and ack and not syn and not rst and ln == 0 and ts - p_[1] <= 2 and (p_[0] == 'rst' or an != (p_[2] + 1) % (1 << 32)): out.append(n)
+        if syn and not ack: last[me] = ('syn', ts, seq)
+        elif rst: last[me] = ('rst', ts, seq)
+        else: last.pop(me, None)
+    if len(_CA) > 20: _CA.pop(next(iter(_CA)))
+    _CA[k] = out; return out
+
+
+def xp(path, f):
+    """필터 안의 vitalone.challenge_ack 를 그 파일의 프레임 번호 목록으로 바꾼다."""
+    if not f or CHA not in f or not path: return f
+    L = challenge_acks(path); return f.replace(CHA, '(frame.number in {%s})' % ','.join(map(str, L)) if L else 'frame.number == 0')
+
+
+def check(path, f): run(['-r', path, '-c', '1'] + flt(xp(path, f)), 15)
 
 
 def cols():
@@ -60,7 +93,7 @@ def rows(path, f):
     k = (path, os.path.getmtime(path), f)
     with LOCK:
         if k in CACHE: CACHE.move_to_end(k); return CACHE[k]
-    c = cols(); a = ['-r', path] + flt(f) + ['-T', 'fields', '-E', 'separator=/t', '-E', 'occurrence=f', '-E', 'quote=n']
+    c = cols(); a = ['-r', path] + flt(xp(path, f)) + ['-T', 'fields', '-E', 'separator=/t', '-E', 'occurrence=f', '-E', 'quote=n']
     for e in ('frame.number', 'frame.time_relative', 'frame.time_epoch', c['src'], c['dst'], c['proto'], 'frame.len', c['info'], 'frame.interface_id', 'tcp.stream', 'udp.stream', 'tcp.analysis.flags', 'tcp.flags.reset', 'tcp.flags.syn', 'tcp.srcport', 'tcp.dstport'): a += ['-e', e]
     o = []
     for l in run(a, 120, 256 << 20).split('\n'):
@@ -109,7 +142,7 @@ def table(t):
 
 
 def stats(path, k, f, RR=None):
-    f = (f or '').strip(); flt(f); z = ',' + f if f else ''
+    f = xp(path, (f or '').strip()); flt(f); z = ',' + f if f else ''
     if k in ('tcp', 'udp', 'ip', 'eth'): return {'cols': ['Address A', 'Address B', 'Packets', 'Size', 'A → B packets', 'A → B size', 'B → A packets', 'B → A size', 'Start (s)', 'Duration (s)'], 'rows': table(run(['-r', path, '-q', '-z', 'conv,%s%s' % (k, z)], 90)), 'num': [2, 4, 6, 8, 9]}
     if k == 'ep':
         d = {}
@@ -150,7 +183,7 @@ def counts(paths, lib, f=''):
             a = [0] * len(L)
             if not run(['-r', p, '-c', '1', '-T', 'fields', '-e', 'frame.number'], 30).strip(): CNT[k] = a; continue
             for z in range(0, len(L), 45):
-                w = [('(%s) && (%s)' % (f, q)) if f else q for q in L[z:z + 45]]; t = run(['-r', p, '-q'] + [x for q in w for x in ('-z', 'io,stat,0,' + q)], 120)
+                w = [xp(p, ('(%s) && (%s)' % (f, q)) if f else q) for q in L[z:z + 45]]; t = run(['-r', p, '-q'] + [x for q in w for x in ('-z', 'io,stat,0,' + q)], 120)
                 c = [int(b) for b in re.findall(r'\|\s*[\d.]+\s*<>\s*\S+\s*\|\s*(\d+)\s*\|', t)]; h = re.search(r'Col\s+1:\s*(.{1,14})', t); hd = h.group(1).strip().rstrip('|').strip() if h else ''
                 # 모든 패킷의 시각이 같으면(1개짜리 캡처) io,stat이 빈 표를 찍는다 → 필터마다 센다
                 if not c and re.search(r'Duration:\s*0(\.0+)?\s', t):

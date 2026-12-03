@@ -77,12 +77,12 @@ def read(f, ids):
 def edge(o, f, x):
     j = f.nsx.get('/api/v1/transport-nodes/%s/status' % x['node']); s = (j.get('node_status') or {}).get('system_status') or {}; c = s.get('cpu_usage') or {}; t = j.get('tunnel_status') or {}
     v = o['v']; v['Status'] = j.get('status', '?'); r = lambda k: None if c.get(k) is None else round(float(c[k]), 1)
-    v['Datapath max %'], v['Service max %'] = r('highest_cpu_core_usage_dpdk'), r('highest_cpu_core_usage_non_dpdk')
+    v['DPDK max %'], v['Service max %'] = r('highest_cpu_core_usage_dpdk'), r('highest_cpu_core_usage_non_dpdk')
     if s.get('mem_total'): v['Memory %'] = round(100 * s.get('mem_used', 0) / s['mem_total'], 1)
     if t: v['Tunnels'] = '%s up, %s down' % (t.get('up_count', 0), t.get('down_count', 0))
     if v['Status'] != 'UP': lv(o, 'warn' if v['Status'] == 'DEGRADED' else 'bad', 'Status')
     if t.get('down_count'): lv(o, 'bad', 'Tunnels')
-    _up(o, v, 0, ('Datapath max %', 70, 90), ('Memory %', 85, 95))
+    _up(o, v, 0, ('DPDK max %', 70, 90), ('Memory %', 85, 95))
 
 
 def mgr(o, f, x):

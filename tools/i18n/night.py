@@ -12,6 +12,7 @@ with sync_playwright() as p:
     h=g.evaluate("(tree.hosts.find(h=>!h.nossh&&!h.error&&!h.nonsx)||{}).id")
     if h:
         g.evaluate("go('esx')");g.wait_for_timeout(2500);g.locator('main tr:has(button:text-is(\"View live\")) button:text-is(\"View live\")').first.click();g.wait_for_timeout(6000);P(g.evaluate("!!halt") or g.evaluate("page")=='esx' and g.locator('.gate').count()==0,'ESX Live View live starts reading')
+        g.locator('main button:text-is("Stop reading")').first.click();g.wait_for_timeout(2500);P(g.evaluate("api('/api/activity').then(a=>a.live.filter(l=>l.id.startsWith('live:top:')).length)")==0,'ESX Live Stop reading ends esxtop on the server')
     else: print('no SSH host available for ESX test')
     # Object Browser selection → URL, Back
     g.evaluate("goObj(tree.edges[0].id,'live')");g.wait_for_timeout(2000)

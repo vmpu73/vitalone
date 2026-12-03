@@ -35,8 +35,9 @@ def health(f, ids, only=None):
     if ids is None: raise ValueError('Select the devices to check')
     W = lambda k: only is None or k in only
     out, objs, tl, L = [], [], threading.local(), threading.Lock(); prog = f.hprog = {'n': 0, 'total': 0, 'now': []}
-    def add(sev, cat, name, msg, tid='', view='', hint=''):
+    def add(sev, cat, name, msg, tid='', view='', hint='', raw=False):
         z = {'sev': sev, 'cat': cat, 'name': name, 'msg': msg, 'id': tid, 'view': view, 'hint': hint}
+        if raw: z['raw'] = 1      # 장비가 쓴 원문: 화면 번역기가 건드리지 않게 표시
         with L: out.append(z)
         if getattr(tl, 'cur', None) is not None: tl.cur.append(z)
     def obj(kind, name, tid=''):
@@ -49,7 +50,7 @@ def health(f, ids, only=None):
         try: val = fn()
         except Exception as e: val = ''; add('unk', o['kind'], o['name'], '%s: %s' % (name, str(e) or type(e).__name__), o['id'], view)
         rank = ['bad', 'warn', 'unk', 'info']; sv = min((z['sev'] for z in tl.cur), key=rank.index, default='ok')
-        o['items'].append({'check': name, 'crit': crit, 'val': '' if val is None else str(val), 'sev': sv, 'msgs': [z['msg'] for z in tl.cur][:20], 'n': len(tl.cur), 'view': view}); tl.cur = None
+        o['items'].append({'check': name, 'crit': crit, 'val': '' if val is None else str(val), 'sev': sv, 'msgs': [{'raw': z['msg']} if z.get('raw') else z['msg'] for z in tl.cur][:20], 'n': len(tl.cur), 'view': view}); tl.cur = None
     def skip(o, name, why): o['items'].append({'check': name, 'crit': '', 'val': '', 'sev': 'skip', 'msgs': [why], 'n': 0, 'view': ''})
     def nm(k, x):
         import numa
@@ -84,7 +85,7 @@ def health(f, ids, only=None):
         o = obj('NSX alarms', 'Open alarms')
         def a():
             r = V.alarms(f)['rows']
-            for a in r: add('bad' if a[0]['!'] == 'bad' else 'warn', 'NSX alarms', '%s / %s' % (a[1], a[2]), a[4], '', '', a[5])
+            for a in r: add('bad' if a[0]['!'] == 'bad' else 'warn', 'NSX alarms', '%s / %s' % (a[1], a[2]), a[4]['raw'], '', '', a[5]['raw'], True)
             return '%d open' % len(r)
         item(o, 'Open alarms', 'None', a)
     def vcs():
@@ -129,11 +130,11 @@ def health(f, ids, only=None):
             return '%d of %d up' % (sum(z.get('state') == 'up' for z in l), len(l))
         def core():
             g, c0 = f.sample(x); time.sleep(2); _, c1 = f.sample(x); b['g'] = g; b['d'] = {k[2:]: c1[k] - v for k, v in c0.items() if k.endswith('Drop pps') and k in c1}
-            c = {k: v for k, v in g.items() if k.startswith('Core')}
+            c = {k: v for k, v in g.items() if k.startswith('DPDK core') and k.endswith('%')}
             if not c: raise RuntimeError('No core values were returned')
             for k, v in c.items():
-                if v >= 80: add('bad', 'Edge', x['name'], 'Datapath %s: %.0f%%' % (k.replace(' %', ''), v), x['id'], 'perf', 'One high core means a single large flow')
-            return 'Highest %.0f%% of %d cores' % (max(c.values()), len(c))
+                if v >= 80: add('bad', 'Edge', x['name'], '%s: %.0f%%' % (k.replace(' %', ''), v), x['id'], 'perf', 'One high core means a single large flow')
+            return 'Highest %.0f%% of %d DPDK cores' % (max(c.values()), len(c))
         def drop():
             d = b['d']
             for k, v in d.items():
@@ -160,7 +161,7 @@ def health(f, ids, only=None):
         if W('e.node'): item(o, 'Node and services', 'Up', st, 'cl')
         if 'j' in b: item(o, 'Peer Edge channels', 'All up', peers, 'cl')
         if W('e.bfd'): item(o, 'BFD sessions', 'All up', bfd, 'bfd')
-        if W('e.core'): item(o, 'Datapath cores', 'Below 80%', core, 'perf')
+        if W('e.core'): item(o, 'DPDK cores', 'Below 80%', core, 'perf')
         if 'd' in b: item(o, 'Physical port drops', 'No increase', drop, 'ports'); item(o, 'Half-open connections', 'Below 1,000 per interface', half)
         if W('e.mem'): item(o, 'Memory pools', 'Below 85%', pool, 'pool')
         if W('e.numa'): item(o, 'NUMA placement', 'Ports and cores on one node', lambda: nm('edge', x), 'numa')
@@ -277,6 +278,23 @@ def health(f, ids, only=None):
     return {'t': time.time(), 'find': sorted(out, key=lambda z: (o[z['sev']], z['cat'])), 'objs': objs, 'ok': ok, 'edges': done('Edge'), 'hosts': done('Host'), 'ne': len(f.tree_['edges']), 'nh': len(f.tree_['hosts']), 'ids': list(ids), 'checks': sorted(only or []), 'par': HPAR, 'cancelled': stop.is_set(), 'mgr': len(f.tree_['mgr'])}
 
 
+_RN = {}
+def rule_name(f, i):
+    """방화벽 룰 번호 → NSX 의 룰 이름(10분 보관, 못 찾으면 빈 문자열)"""
+    i = str(i or '').strip()
+    if not i.isdigit() or i == '0': return ''
+    c = _RN.get(i)
+    if c and c[1] > time.time(): return c[0]
+    try: n = ((f.nsx.get('/policy/api/v1/search/query', params={'query': 'resource_type:Rule AND rule_id:%s' % i}).get('results') or [{}])[0]).get('display_name') or ''
+    except Exception: n = ''
+    _RN[i] = (n, time.time() + 600); return n
+
+def name_rules(f, rows):
+    ids = list(dict.fromkeys(str(s.get('rule') or '') for s in rows if s.get('rule')))[:40]
+    with cf.ThreadPoolExecutor(4) as p: nm = dict(zip(ids, p.map(lambda i: rule_name(f, i), ids)))
+    for s in rows: s['rule_name'] = nm.get(str(s.get('rule') or ''), '')
+    return rows
+
 def find_sessions(f, q):
     """모든 Active 게이트웨이 인터페이스와 모든 vNIC에서 한 번에 찾는다."""
     ip = str(ipa.ip_address(q['ip'])); port = str(int(q['port'])) if q.get('port') else ''; seen, jobs = set(), []
@@ -324,6 +342,7 @@ def find_sessions(f, q):
                     k = (t, n if t == 'DFW' else x['edge'] + x['lif'], s['proto'], s['src'], s['dst'], s['dir'])
                     if k not in seen: seen.add(k); s.pop('raw', None); rows.append(dict(s, where=t, at=n, id=x['id']))
             except Exception as e: errs.append('%s: %s' % (n, e))
+    name_rules(f, rows)
     why = ''
     if not rows:
         why = ('No point to search: this IP is not a VM on an NSX segment and no Edge has a gateway firewall interface for it.' if not jobs else
@@ -422,7 +441,7 @@ def diagnose(f, q):
     def endpoint(X, who, e):
         if not X.get('vm'): return
         if X.get('power') != 'VM_RUNNING': add('bad', who, 'VM %s power state %s' % (X['vm'], X.get('power')))
-        else: add('ok', who, 'Found VM %s, powered on, on host %s, connected to segment %s' % (X['vm'], X.get('host'), X.get('seg', '(not an NSX segment)')), X.get('vnic', ''))
+        else: add('ok', who, 'Found VM %s, powered on, on host %s, %s' % (X['vm'], X.get('host'), ('connected to segment %s' % X['seg']) if X.get('seg') else 'segment not identified: no NSX segment has a gateway subnet that contains this IP'), X.get('vnic', ''))
         if X.get('vnic'):
             x = f.idx[X['vnic']]
             if X['filter']:
@@ -466,10 +485,11 @@ def diagnose(f, q):
     endpoint(A, 'Source', leg)
     for u in A.get('uplinks', [])[:2]: pt(u, leg)
     B = B0; ext = not A.get('gw')
+    if A.get('gw') and '/tier-1s/' in A['gw'] and (B.get('dnat') or B.get('vs')): hop('T1', t.names.get(A['gw'], A['gw']), 'Gateway of %s (distributed routing on the source host)' % (A.get('seg') or src), (), leg)
     if B.get('dnat'):
         new = B['dnat'].split('/')[0]
         if ext: north(leg, B['nat_gw'])
-        hop('nat', 'DNAT ' + (B.get('nat_rule') or ''), '%s → %s' % (final, new), (), leg); add('ok', 'DNAT', '%s → %s (%s, %s)' % (final, new, B.get('nat_rule'), t.names.get(B['nat_gw'], '')))
+        hop('nat', 'DNAT ' + (B.get('nat_rule') or ''), '%s → %s on %s' % (final, new, t.names.get(B['nat_gw'], '') or '?'), (), leg); add('ok', 'DNAT', '%s → %s (%s, %s)' % (final, new, B.get('nat_rule'), t.names.get(B['nat_gw'], '')))
         final = new; leg = flt(src, final); B = t.locate(final); ext = False
     if B.get('vs'):
         v = next((x for x in B['vs'] if not port or str(port) in x.get('ports', [])), None)
@@ -590,8 +610,7 @@ def traceflow(f, q):
     rows = []; RN = {}
     def rule(i):                                  # 방화벽 룰 번호 → 이름(NSX 검색, 못 찾으면 번호만)
         if i not in RN:
-            try: r_ = (f.nsx.get('/policy/api/v1/search/query', params={'query': 'resource_type:Rule AND rule_id:%s' % i}).get('results') or [{}])[0]; RN[i] = r_.get('display_name') or ''
-            except Exception: RN[i] = ''
+            RN[i] = rule_name(f, i)
         return 'Rule %s%s' % (i, ' "%s"' % RN[i] if RN[i] else '')
     for n, x in enumerate(o, 1):
         k = x.get('resource_type', '').replace('TraceflowObservation', '').replace('Policy', ''); ct = x.get('component_type') or ''

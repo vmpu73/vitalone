@@ -5,7 +5,7 @@ MAXOBJ, MAXDUR, MINIV, RUNS = 12, 86400, 5, 4
 LOGF = {'edge': ('edgeroot', '/var/log/syslog'), 'host': ('host', '/var/log/vmkernel.log')}
 
 
-UNIT = [(r'^slowpath', 'slowpath', 'pps'), (r'%$', 'Utilization', '%'), (r'Mbps$', 'Throughput', 'Mbps'), (r'ms$', 'Latency', 'ms'), (r'(?i)drop|shortage|full|error', 'Drops', 'packets/s'), (r'pps$', 'Packets', 'pps'), (r'(CPS|RPS)$', 'New connections · Requests', '/s'), (r'half-open', 'GFW half-open', ''), (r'GFW connections', 'GFW connections', ''), (r'sessions', 'Current sessions', '')]
+UNIT = [(r'slowpath pps$', 'slowpath', 'pps'), (r'%$', 'Utilization', '%'), (r'Mbps$', 'Throughput', 'Mbps'), (r'ms$', 'Latency', 'ms'), (r'(?i)drop|shortage|full|error', 'Drops', 'packets/s'), (r'pps$', 'Packets', 'pps'), (r'(CPS|RPS)$', 'New connections · Requests', '/s'), (r'half-open', 'GFW half-open', ''), (r'GFW connections', 'GFW connections', ''), (r'sessions', 'Current sessions', '')]
 
 
 def mgroup(k):
@@ -13,7 +13,7 @@ def mgroup(k):
     t, u = 'Other', ''
     for rx, tt, uu in UNIT:
         if re.search(rx, k): t, u = tt, uu; break
-    if u == '%': t = 'Service core' if 'Service core' in k else 'Datapath core' if re.match(r'^Core', k) else 'Disk' if re.match(r'(?i)^Disk', k) else 'CPU · Memory'
+    if u == '%': t = 'Service core' if 'Service core' in k else 'DPDK core' if re.match(r'^DPDK core', k) else 'Disk' if re.match(r'(?i)^Disk', k) else 'CPU · Memory'
     return t
 
 
@@ -110,8 +110,8 @@ class Collect:
                             if self.on_value:
                                 try: self.on_value(x['id'], t, v)
                                 except Exception: pass
-                            hot = max([z for k, z in v.items() if re.match(r'Core \d+ %', k)] or [0])
-                            if d['guard'] and x['kind'] == 'edge' and hot >= 90: d['note'] = 'Stopped by the safety limit: a datapath core of %s reached %.0f%%' % (x['name'], hot); d['_skip'] = 1; stop.set()
+                            hot = max([z for k, z in v.items() if re.match(r'DPDK core \d+ %', k)] or [0])
+                            if d['guard'] and x['kind'] == 'edge' and hot >= 90: d['note'] = 'Stopped by the safety limit: a DPDK core of %s reached %.0f%%' % (x['name'], hot); d['_skip'] = 1; stop.set()
                         d['n'] += 1; h.flush(); g = [x for x in live if bad.get(x['id'], 0) >= 3]
                         if g: live = [x for x in live if x not in g]; d['note'] = 'No longer read after three failures: ' + ', '.join(self.label(x) for x in g)
                         if not live and d['items'] == ['live']: break
