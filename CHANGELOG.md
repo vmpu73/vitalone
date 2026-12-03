@@ -7,6 +7,7 @@
 - 실시간 값의 기록 시각을 읽기 간격의 정각 격자(5초면 :00, :05, :10)로 맞춤. 1.5.x는 읽기를 마친 시각을 기록해 3초, 7초처럼 간격이 들쭉날쭉했음. 초당 값은 실제로 읽은 시각 차이로 계산. Edge DPDK 코어 값은 10초마다 새로 읽은 회차에만 기록(같은 값을 반복해 기록하지 않음)
 - 차트 View 메뉴: 툴팁과 그리는 선을 구역으로 나누고 항목마다 설명 표시. 선이 8개를 넘을 때만 그리는 선 선택, 숨긴 선이 있을 때만 다시 보이기 표시
 - NUMA 탭의 업링크와 Edge 포트 NUMA 노드: Unknown 대신 이유 표시(노드가 1개인 호스트, 장비가 알려 주지 않음)
+- 호스트 탭 통일: NSX 준비 여부와 ESX root 로그인 여부와 관계없이 모든 호스트가 같은 탭을 표시. NSX가 준비되지 않은 호스트는 NSX 전용 탭 5개만 빠지고 이유 표시, 로그인이 필요한 탭은 탭 안에 로그인 버튼
 - NSX Manager 노드 IP를 인벤토리에 저장(노드별 터미널 접속)
 - 화면 점검(작성 의도를 모르는 검토자의 전 화면 점검) 반영: 기록하지 않을 때 View history는 View earlier recordings로 표시, Recorded Values의 범위가 현재 시각을 넘지 않고 직접 지정 범위 표시, 차트가 없으면 Export와 Remove all charts 비활성, 중복 Image 링크 삭제, 장비 응답보다 짧은 읽기 간격 비활성, 선이 하나인 차트의 View 메뉴 정리, 즐겨찾기가 비었을 때 More 메뉴 안내, Health Check 마지막 실행 시각 표시와 빈 2단계 안내, Changes 칩 묶음 구분과 0건 칩 비활성, Device Commands 입력칸 안내와 보기 전환 단추, Timed Collection 종료 시각을 시작 후 기간으로 표시, 실행 중인 작업이 없을 때 Stop all activity 안내, Boards 저장 메뉴 정리, Live Logs 시작 전 Pause 비활성, Follow stream 설명 · 잘림 · 암호화 안내, 측정 지점이 하나면 Point 선택칸 숨김, ESX Live 로그인 필요 행 버튼 통일, 용어 통일(Recorded values, Favorites)
 - Changes & Alarms: 화면 설명, 심각도 열과 종류 이름(작업 · 설정 변경, 시스템 이벤트, 알람, VitalOne 작업) 분리, 읽는 동안 vCenter 이벤트 건수 표시와 Stop reading, 3일과 7일 범위에 소요 시간 안내
