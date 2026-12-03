@@ -390,7 +390,7 @@ class Fabric:
                 if scope in ('all', 'nsx'):
                     step('Reading the NSX configuration'); raw = diag.Topo.read(self); n = self.nsx.all('/api/v1/transport-nodes'); kind = lambda x: (x.get('node_deployment_info') or {}).get('resource_type')
                     c = {'segs': len(raw['seg']), 'vs': len(raw['vs']), 't1': len(raw['t1']), 'edges': sum(kind(x) == 'EdgeNode' for x in n), 'hosts': sum(kind(x) == 'HostNode' for x in n), 'vcs': len(self.vcs)}
-                    over, hard = ff.check(c)
+                    over, hard = ff.check(self.total(c))
                     if hard: raise RuntimeError('This size (%s) cannot manage this environment, so the sync was not run: %s. Deploy a larger size' % (ff.L['name'], ff.say(hard)))
                     step('Reading Edges and hosts'); self.build(scope == 'all', step); self.topo_ = (time.time(), diag.Topo(self, raw)); self.raw = raw
                 else:
@@ -402,10 +402,16 @@ class Fabric:
                     self.tree_['hosts'] = hs + self.merge_vc(hs, {scope}); self.tree_['vc'] = self.vc; self.tree_['t'] = time.time(); self.index()
                 self.topo_[1] and setattr(self.topo_[1], 'f', self)
                 cnt = {'edges': len(self.tree_['edges']), 'hosts': len(self.tree_['hosts']), 'vms': sum(y['kind'] == 'vm' for x in self.tree_['hosts'] for y in x['children']), 't1': len(self.raw['t1']) if self.raw else 0, 'segs': len(self.raw['seg']) if self.raw else 0, 'vs': len(self.raw['vs']) if self.raw else 0, 'vcs': len(self.vcs)}
-                over, _ = ff.check(cnt); self.tree_.update(cnt=cnt, over=ff.say(over)); self.save()
+                self.tree_.update(cnt=cnt); over, _ = ff.check(self.total(cnt)); self.tree_.update(over=ff.say(over)); self.save()
         finally: self.reap(-1)
         new = {i: (x['kind'], x['name']) for i, x in self.idx.items() if x['kind'] in ('edge', 'host', 'vm', 'sr', 'lb')}
         return {'t': time.time(), 'scope': scope, 'sec': round(time.time() - t0, 1), 'cnt': cnt, 'over': ff.say(over), 'add': [new[i] for i in new if i not in old][:200] if old else [], 'del': [old[i] for i in old if i not in new][:200], 'nadd': sum(i not in old for i in new) if old else 0, 'ndel': sum(i not in new for i in old), 'api': STAT['api'] - c0['api'], 'ssh': STAT['ssh'] - c0['ssh'], 'vc': STAT['vc'] - c0['vc'], 'err': [v['name'] + ': ' + v['error'] for v in self.vc.values() if v.get('error')] + [x['name'] + ': ' + x['error'] for x in self.tree_['edges'] + self.tree_['hosts'] if x.get('error')]}
+
+    def total(self, c):
+        """Form factor 한도는 등록한 모든 NSX의 합계로 본다. 다른 NSX는 마지막 동기화 수를 더한다. vCenter는 등록된 전체 수."""
+        oth = [f for f in (getattr(self, 'peers', None) or (lambda: []))() if f is not self]
+        t = {k: v + sum(((f.tree_ or {}).get('cnt') or {}).get(k, 0) for f in oth) for k, v in c.items() if k != 'vcs'}
+        t['vcs'] = c.get('vcs', 0) + sum(len(f.vcs) for f in oth); return t
 
     def index(self):
         idx = {}; self.pfx()

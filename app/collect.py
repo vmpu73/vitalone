@@ -227,7 +227,7 @@ class Collect:
                 elif re.search(r'half-open', c, re.I) and mx[1] > 0:
                     F.append(['Warning', nm.get(x, x), c, 'Half-open connections (SYN without answer): up to %s at %s. The far side is not answering or a scan is running' % (mx[1], iso(mx[0])[11:]), iso(first)])
                 elif c.endswith('%') and mx[1] >= 90:
-                    F.append(['Critical' if mx[1] >= 95 else 'Warning', nm.get(x, x), c, 'Reached %s%% at %s%s' % (round(mx[1], 1), iso(mx[0])[11:], '. The CLI commands that VitalOne runs use the service cores and add 10 to 20 points, so check the level outside the collection too' if 'service core' in c.lower() else ''), iso(mx[0])])
+                    F.append(['Critical' if mx[1] >= 95 else 'Warning', nm.get(x, x), c, 'Reached %s%% at %s%s' % (round(mx[1], 1), iso(mx[0])[11:], '. Readings run on the service cores, so compare with the level outside the collection' if 'service core' in c.lower() else ''), iso(mx[0])])
         for c in r['changes']: F.append([sev.get(c['sev'], 'Info'), c['dev'], c['item'] or c['cat'], '%s: %s -> %s (between %s and %s)' % (c['what'], c['a'], c['b'], iso(c['t0'])[11:], iso(c['t1'])[11:]), iso(c['t1'])])
         F.sort(key=lambda z: (['Critical', 'Warning', 'Info'].index(z[0]) if z[0] in ('Critical', 'Warning', 'Info') else 3, z[4]))
         fh = ['Severity', 'Object', 'Item', 'What happened', 'Time']

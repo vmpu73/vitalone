@@ -139,8 +139,16 @@ async def sync_post(r):
     SY['task'] = asyncio.create_task(go()); await asyncio.sleep(.05); return J({'ok': 1})
 
 
+def ffsum():
+    """화면에 보이는 사용량과 초과 항목: 등록한 모든 NSX의 합계"""
+    if not FAB: return None, ''
+    fs = [f for f in FAB.fabs if (f.tree_ or {}).get('cnt')]
+    if not fs: return None, ''
+    t = fs[0].total(fs[0].tree_['cnt']); t['nsx'] = len(FAB.fabs); return t, ff.say(ff.check(t)[0])
+
+
 @need('viewer')
-async def sync_get(r): return J(dict({k: SY[k] for k in ('run', 'step', 'err', 't0', 'id')}, now=time.time(), hist=S.get('syncs') or [], ff=ff.L, all=ff.ALL, cnt=(FAB.tree_ or {}).get('cnt') if FAB else None, over=(FAB.tree_ or {}).get('over', '') if FAB else '', t=(FAB.tree_ or {}).get('t') if FAB else None))
+async def sync_get(r): return J(dict({k: SY[k] for k in ('run', 'step', 'err', 't0', 'id')}, now=time.time(), hist=S.get('syncs') or [], ff=ff.L, all=ff.ALL, cnt=ffsum()[0], over=ffsum()[1], t=(FAB.tree_ or {}).get('t') if FAB else None))
 
 
 @need('viewer')

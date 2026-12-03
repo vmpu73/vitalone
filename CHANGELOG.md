@@ -1,5 +1,10 @@
 # 변경 이력
 
+## 1.5.1 (2026-12-03)
+- 크기별 인벤토리 한도(호스트, VM, Edge, Tier-1 게이트웨이, 세그먼트, 가상 서버)를 등록한 모든 NSX의 합계로 판정. 1.5.0은 NSX마다 따로 판정해 NSX를 여러 대 등록하면 크기보다 큰 환경을 받아들일 수 있었음. vCenter 한도는 등록한 전체 vCenter 수
+- Administration › Sync Inventory의 사용량과 한도 초과 표시를 모든 NSX 합계로 표시. Administration › Settings의 크기 표에 NSX Manager 행 추가
+- 문서: 크기 선택 표 아래에 NSX Manager 수 기준(NSX 인스턴스, 클러스터는 VIP 1대)과 합계 기준 설명 추가. 점검표 크기 시트에도 같은 설명
+
 ## 1.5.0 (2026-12-03)
 - NSX Manager 여러 대 등록: 크기별 한도(Tiny 1, Small 2, Medium 4, Large 8). 관리 › 통합 › Add › NSX로 추가하고, 추가한 NSX만 바로 동기화. 인벤토리 트리는 NSX마다 루트를 따로 표시하고, Health Check, Changes & Alarms, Timed Collection, State Compare, 알림은 NSX마다 실행한 결과를 합쳐 표시. Path Diagnosis, Find Connections, Traceflow는 Source IP가 속한 NSX를 자동 선택. 첫 NSX의 개체 ID는 그대로라 기존 즐겨찾기, 기록, 알림 규칙 유지
 - vCenter와 NSX 연결 관계: NSX의 Compute Manager 목록을 주소, IP, Certificate Thumbprint으로 맞춰 통합 화면의 Linked vCenters, Linked NSX 열과 트리의 vCenter 루트에 표시. NSX에만 등록된 vCenter(not registered here), 두 NSX에 등록된 vCenter(also in), 연결 없는 vCenter(Not linked to NSX) 구분

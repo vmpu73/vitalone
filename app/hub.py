@@ -58,6 +58,7 @@ class Hub:
         for n in on: self.fabs.append(Fabric(store, dict(c, manager=n['manager'], nsx_user=n['nsx_user'], nsx_pw=n['nsx_pw'], verify=n.get('verify'), fp=n.get('fp', ''), name=n.get('name', ''), vcenters=own(pxof(n['id']))), pxof(n['id'])))
         self.idx, self.vcs, self.tops = MView(self, 'idx'), MView(self, 'vcs'), MView(self, 'tops'); self.sstop = Stop(self); self._t = (None, None)
         self.lk = threading.Lock(); self._hf = None; self._ipk = (None, {})
+        for f in self.fabs: f.peers = lambda: self.fabs
         for f in self.fabs[1:]: f.mem = self.fabs[0].mem      # 화면에서 로그인한 장비 암호는 모든 인스턴스가 같이 쓴다
 
     # 첫 NSX와 같은 이름의 속성은 첫 NSX의 것. 함수는 첫 인자가 개체(또는 ID)면 그 개체의 Fabric이 실행한다.
