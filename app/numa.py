@@ -72,7 +72,7 @@ def host_view(p, prev=None, dt=0, edges=()):
         F += [('warn', 'NUMA node %d has less than 5%% free memory. New memory of VMs on it is allocated on another node (remote)' % x['id']) for x in N if x['free'] < .05 * x['total']]
     if len(p.get('lat') or []) > 1: S.append({'title': 'Memory latency between nodes (sched-stats numa-latency)', 'cols': ['Line'], 'rows': [[' '.join(l)] for l in p['lat']], 'num': [], 'note': 'Access to a remote node is slower than to the local node. The larger the ratio, the more remote memory costs.'})
     nn = {z for _, z, _ in p['nic'] if z is not None}
-    if p['nic']: S.append({'title': 'Uplinks by NUMA node', 'cols': ['Uplink', 'NUMA node'], 'rows': [[a, 'Unknown' if z is None else z] for a, z, _ in p['nic']], 'num': [], 'note': 'All uplinks are on node %d. Traffic of VMs on other nodes crosses the CPU interconnect.' % min(nn) if len(nn) == 1 else ''})
+    if p['nic']: S.append({'title': 'Uplinks by NUMA node', 'cols': ['Uplink', 'NUMA node'], 'rows': [[a, z if z is not None else 'Node 0 (the only node of this host)' if one else 'Not reported by the server (no PCI NUMA information from the BIOS)'] for a, z, _ in p['nic']], 'num': [], 'note': 'All uplinks are on node %d. Traffic of VMs on other nodes crosses the CPU interconnect.' % min(nn) if len(nn) == 1 else ''})
     R, rate = [], prev is not None and dt >= 20
     for v in p['vms']:
         t = v['loc'] + v['rem']; pc = round(100 * v['loc'] / t, 1) if t else 100.0; far = t > 262144 and pc < 80; nd = sorted((a, b) for a, b in v['nodes'].items() if b >= 1); two = len(nd) > 1 and min(b for _, b in nd) >= 20 and len(set(v['home'])) == 1
@@ -163,13 +163,13 @@ def edge_view(dp, ports, sysfs):
     R = []
     for n, p in ports:
         s = p.get('socket'); s = int(s) if str(s).lstrip('-').isdigit() and int(s) >= 0 else None; near = cn.get(s, []) if s is not None else []
-        if s is None: st = V('warn', 'Node unknown')
+        if s is None: st = V('', 'Cannot compare: the device does not report the NUMA node of this port')
         elif not info: st = V('', 'Needs Edge root login to compare with the cores')
         elif len(info) == 1: st = V('ok', 'Local')
         elif not near: st = V('bad', 'No DPDK core on the port node'); F.append(('bad', 'Port %s is on NUMA node %d but no DPDK core is' % (n, s)))
         elif len(near) < len(cores): st = V('warn', '%d of %d DPDK cores are remote' % (len(cores) - len(near), len(cores))); F.append(('warn', 'Port %s is on NUMA node %d, %d of %d DPDK cores are on another node' % (n, s, len(cores) - len(near), len(cores))))
         else: st = V('ok', 'Local')
-        R.append([n, p.get('pci', ''), p.get('driver', ''), 'Unknown' if s is None else s, ', '.join(map(str, near)), p.get('rx_queue', ''), p.get('tx_queue', ''), st])
+        R.append([n, p.get('pci', ''), p.get('driver', ''), 'Not reported by the device' if s is None else s, ', '.join(map(str, near)), p.get('rx_queue', ''), p.get('tx_queue', ''), st])
     S.append({'title': 'Ports', 'cols': ['Port', 'PCI', 'Driver', 'NUMA node', 'DPDK cores on that node', 'Rx queues', 'Tx queues', 'Result'], 'rows': R, 'num': [5, 6], 'note': 'A core that polls a port of another NUMA node reads every packet across the CPU interconnect. Throughput drops and latency rises. Use ports and DPDK cores on the same node.'})
     return {'sections': S, 'find': F}
 
@@ -182,3 +182,48 @@ def edge(f, x):
     r = edge_view(f.cli(x['ip'], 'get dataplane'), [(n, p if isinstance(p, dict) else {}) for n, p in P], s)
     if w: r['sections'][0]['note'] = 'CPU and memory nodes were not read: ' + w
     return r
+
+
+def rate_cmd(secs, step):
+    """정한 시간 동안 step 초마다 VM별 NUMA 이동 누적값을 읽는다(조회만). 끝에 VM별 메모리 로컬 비율."""
+    n = max(1, int(secs) // int(step))
+    return ('echo @vm; localcli vm process list; echo @opt; vsish -e get /config/Numa/intOpts/LocalityWeightActionAffinity 2>/dev/null; echo @nodes; vsish -e ls /memory/nodeList/; '
+            'i=0; while [ $i -le %d ]; do echo "@s $(date +%%s)"; sched-stats -t numa-migration; [ $i -lt %d ] && sleep %d; i=$((i+1)); done; echo @cl; sched-stats -t numa-clients') % (n, n, int(step))
+
+
+def rate(o):
+    """rate_cmd 출력 → VM별 분당 이동 추이와 판정.
+    판정(esxi-numa-diag numa-mig-rate.sh 기준): locality 이동(localityMig + localitySwap)이 분당 3회 이상이고 누적 로컬 메모리 90% 미만이면 첫째 후보,
+    분당 1회 이상이고 80% 미만이면 둘째 후보, 분당 3회 이상이지만 로컬 비율이 좋으면 관찰, load 이동이 더 많으면 CPU 부하가 원인."""
+    vm = dict((c, n) for c, n in re.findall(r'VMX Cartel ID:\s*(\d+)\s*\n(?:.*\n)*?\s*Display Name:\s*(.*)', o))
+    opt = re.search(r'Current value:\s*(\d+)', o.split('@opt', 1)[-1].split('@nodes', 1)[0]); dflt = re.search(r'Default value:\s*(\d+)', o.split('@opt', 1)[-1].split('@nodes', 1)[0])
+    nodes = len([l for l in o.split('@nodes', 1)[-1].split('@s', 1)[0].splitlines() if l.strip()])
+    S = []
+    for blk in o.split('\n@s ')[1:]:
+        t, _, body = blk.partition('\n'); agg = {}
+        for w in (l.split() for l in body.split('@cl')[0].splitlines()):
+            if len(w) >= 12 and w[0].startswith('vm.') and w[3].isdigit():
+                a = agg.setdefault(w[0], [0, 0, 0, 0]); a[0] += int(w[3]); a[1] += int(w[4]); a[2] += int(w[5]) + int(w[10]); a[3] += int(w[7])
+        if t.strip().isdigit(): S.append((int(t.strip()), agg))
+    cl = {}
+    for w in (l.split() for l in o.split('@cl', 1)[-1].splitlines()):
+        if len(w) >= 10 and w[0].startswith('vm.') and w[6].isdigit():
+            c = cl.setdefault(w[0], {'home': set(), 'loc': 0, 'rem': 0, 'cw': 0, 'cs': 0}); c['home'].add(w[3]); lm, rm = int(w[6]), int(w[7]); c['loc'] += lm; c['rem'] += rm
+            c['cw'] += lm + rm; c['cs'] += (lm + rm) * float(w[9])
+    out, T = [], [t for t, _ in S]
+    for g in sorted({k for _, a in S for k in a}):
+        name = vm.get(g[3:], g); ser = []
+        for (t0, a0), (t1, a1) in zip(S, S[1:]):
+            if g in a0 and g in a1 and t1 > t0: ser.append((t1, round((a1[g][2] - a0[g][2]) * 60 / (t1 - t0), 1)))
+        if len(S) < 2 or g not in S[0][1] or g not in S[-1][1]: continue
+        dt = (S[-1][0] - S[0][0]) / 60 or 1; d = [(S[-1][1][g][i] - S[0][1][g][i]) / dt for i in range(4)]
+        c = cl.get(g, {}); cumm = round(c['cs'] / c['cw'], 1) if c.get('cw') else None; curr = round(100 * c['loc'] / (c['loc'] + c['rem']), 1) if c.get('loc', 0) + c.get('rem', 0) else None
+        loc, load = round(d[2], 1), round(d[1], 1)
+        v = ''
+        if loc >= 3 and cumm is not None and cumm < 90: v = 'First candidate'
+        elif loc >= 1 and cumm is not None and cumm < 80: v = 'Second candidate'
+        elif loc >= 3: v = 'Watch'
+        if load > loc and load >= 1: v = 'CPU load is the cause'
+        out.append({'name': name, 'home': ','.join(sorted(c.get('home', []))), 'curr': curr, 'cumm': cumm, 'loc': loc, 'load': load, 'bal': round(d[0], 1), 'v': v, 'ser': ser})
+    out.sort(key=lambda z: (-z['loc'], z['name']))
+    return {'t': T, 'vms': out, 'opt': int(opt.group(1)) if opt else None, 'dflt': int(dflt.group(1)) if dflt else None, 'nodes': nodes}

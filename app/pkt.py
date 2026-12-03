@@ -212,7 +212,11 @@ def follow(path, proto, sid):
             s = x.decode('utf-8', 'replace'); s = ''.join(c if c in '\r\n\t' or c.isprintable() and c != '\ufffd' else '.' for c in s)
             if o and o[-1][0] == (1 if m.group(1) else 0): o[-1][1] += s; o[-1][2] += len(x)
             else: o.append([1 if m.group(1) else 0, s, len(x)])
-    return {'a': a.group(1) if a else '', 'b': b.group(1) if b else '', 'seg': o, 'cut': n >= 400000}
+    snap = 0; short = 0          # 캡처할 때 패킷마다 앞부분만 저장했으면 내용이 잘린다
+    if proto in ('tcp', 'udp'):
+        for w in (l.split('\t') for l in run(['-r', path, '-Y', '%s.stream eq %d' % (proto, int(sid)), '-T', 'fields', '-e', 'frame.len', '-e', 'frame.cap_len'], 60).splitlines()):
+            if len(w) == 2 and w[0].isdigit() and w[1].isdigit() and int(w[1]) < int(w[0]): short += 1; snap = max(snap, int(w[1]))
+    return {'a': a.group(1) if a else '', 'b': b.group(1) if b else '', 'seg': o, 'cut': n >= 400000, 'short': short, 'snap': snap, 'enc': bool(n > 200) and sum(z[1].count('.') for z in o) > 0.3 * sum(len(z[1]) for z in o)}
 
 
 def mrows(files, f):

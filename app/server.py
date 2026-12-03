@@ -1,8 +1,8 @@
-import asyncio, socket, calendar, urllib.parse, datetime, io, ipaddress, json, os, re, secrets, shutil, ssl, subprocess, sys, time, zipfile
+import asyncio, math, socket, calendar, urllib.parse, datetime, io, ipaddress, json, os, re, secrets, shutil, ssl, subprocess, sys, time, zipfile
 from aiohttp import web, WSMsgType
 sys.path.insert(0, os.path.dirname(__file__))
 from store import Store, ROLES
-import xlsx, alerts
+import xlsx, alerts, cmdlib
 from devices import Fabric, STAT
 from hub import Hub
 from vsphere import VC, peer
@@ -426,7 +426,9 @@ async def sessions(r):
 
 
 @need('viewer')
-async def views(r): x = target(r); return J([[k, t] for k, t, _ in inspect_.VIEWS.get(x['kind'], [])])
+async def views(r):
+    x = target(r); nsx_only = {'bfd', 'seg', 'filter', 'vsip', 'dfwlog'} if x.get('nonsx') else set()      # NSX가 준비되지 않은 호스트에는 NSX 전용 탭이 없다
+    return J([[k, t] for k, t, _ in inspect_.VIEWS.get(x['kind'], []) if k not in nsx_only])
 
 
 @need('viewer')
@@ -535,15 +537,21 @@ def label(x):
     return x['name']
 
 
+def tick(t, iv):
+    """기록 시각: 읽기 간격의 정각 격자(5초면 :00 :05 :10). 읽는 데 걸린 시간이 회차마다 달라도 간격이 일정하게 찍힌다."""
+    return round(t / iv) * iv if iv >= 1 else t
+
+
 async def poller(i):
-    prev = None
+    prev, last = None, 0
     while LIVE.get(i):
-        t0 = time.time()
+        t0 = time.time(); ivn = min(IVS.get(i, {}).values() or [5])
         try:
             f = fab(); x = f.idx.get(i)
             if not x: raise ValueError('Object not found')
-            g, c = await off(f.sample, x); t = time.time()
-            out = dict(g); dt = t - prev[0] if prev else 0
+            g, c = await off(f.sample, x); tm = time.time(); t = tick(t0, ivn)
+            if t <= last: t = last + ivn if tm >= last + ivn * .5 else tm      # 같은 격자 칸에 두 번 찍히지 않게
+            last = t; out = dict(g); dt = tm - prev[0] if prev else 0       # 초당 값은 실제로 읽은 시각 차이로 계산
             if dt > 0:
                 for k, v in c.items():
                     if k not in prev[1]: continue
@@ -558,7 +566,7 @@ async def poller(i):
                     elif k.startswith('r:'): out[k[2:]] = d
                     elif k.startswith('d:') and (d > 0 or not k.startswith('d:rx_') and not k.startswith('d:tx_')): out['drop %s/s' % k[2:]] = d
             if out: await off(REC.put, 'live', i, label(x), WHO.get(i, ''), {k: round(v, 3) for k, v in out.items()}, t); ALR.feed(i, t, out)
-            prev = (t, c); msg = {'t': t, 'v': {k: round(v, 3) for k, v in out.items()}, 'cost': round(t - t0, 2)}
+            prev = (tm, c); msg = {'t': t, 'v': {k: round(v, 3) for k, v in out.items()}, 'cost': round(tm - t0, 2)}
         except Exception as e:
             msg = {'t': time.time(), 'error': str(e) or type(e).__name__, 'cost': round(time.time() - t0, 2)}
         for w in list(LIVE.get(i, ())):
@@ -566,7 +574,8 @@ async def poller(i):
             except Exception: LIVE.get(i, set()).discard(w)
         await asyncio.sleep(.2); e = WAKE.setdefault(i, asyncio.Event())
         while LIVE.get(i):      # 보는 사람이 없어지면 바로 끝내고, 간격이 바뀌면 다시 계산한다
-            left = min(IVS.get(i, {}).values() or [5]) - (time.time() - t0)
+            iv_ = min(IVS.get(i, {}).values() or [5])
+            left = ((math.floor(t0 / iv_ + .5) + 1) * iv_ if iv_ >= 1 else t0 + iv_) - time.time()      # 다음 격자 시각까지
             if left <= 0: break
             e.clear()
             try: await asyncio.wait_for(e.wait(), left)
@@ -725,7 +734,7 @@ async def validate(r):
     try: n = await off(f.nsx.get, '/api/v1/node'); t = await off(f.nsx.all, '/api/v1/transport-nodes')
     except RuntimeError as e: raise ValueError('Incorrect username or password' if ' 401 ' in str(e) or ' 403 ' in str(e) else str(e))
     finally: f.close()
-    k = [(x.get('node_deployment_info') or {}).get('resource_type') for x in t]; return J({'cert': cert, 'name': 'NSX ' + str(n.get('product_version')), 'found': 'Edges %d, hosts %d' % (k.count('EdgeNode'), k.count('HostNode'))})
+    k = [(x.get('node_deployment_info') or {}).get('resource_type') for x in t]; return J({'cert': cert, 'name': 'NSX ' + str(n.get('product_version')), 'found': 'Edges %d, hosts prepared for NSX %d' % (k.count('EdgeNode'), k.count('HostNode'))})
 
 
 @need('admin')
@@ -881,8 +890,8 @@ async def pk_up(r):
 
 
 LOGMAX, LIVEMAX = 3600, 4 * 3600      # 장비에서 도는 것의 상한(초)
-SDEF = {'banner': '', 'session_h': 8, 'pw_min': 10, 'lock_n': 5, 'lock_min': 5, 'keep': 200, 'keep_days': 30, 'rec_days': 30, 'audit_days': 365, 'cap_secs': 15, 'cap_snap': 256, 'record': 1, 'idle_s': 60, 'live_min': 0}
-SLIM = {'session_h': (1, 24), 'pw_min': (10, 64), 'lock_n': (3, 10), 'lock_min': (1, 60), 'keep': (10, 1000), 'keep_days': (1, 365), 'rec_days': (1, 365), 'audit_days': (30, 1095), 'cap_secs': (1, 300), 'record': (0, 1), 'idle_s': (15, 600), 'live_min': (0, 1440)}
+SDEF = {'banner': '', 'session_h': 8, 'pw_min': 10, 'lock_n': 5, 'lock_min': 5, 'keep': 200, 'keep_days': 30, 'rec_days': 30, 'audit_days': 365, 'cap_secs': 15, 'cap_snap': 256, 'record': 1, 'idle_s': 60, 'live_min': 0, 'term_on': 0, 'term_idle': 15}
+SLIM = {'session_h': (1, 24), 'pw_min': (10, 64), 'lock_n': (3, 10), 'lock_min': (1, 60), 'keep': (10, 1000), 'keep_days': (1, 365), 'rec_days': (1, 365), 'audit_days': (30, 1095), 'cap_secs': (1, 300), 'record': (0, 1), 'idle_s': (15, 600), 'live_min': (0, 1440), 'term_on': (0, 1), 'term_idle': (5, 60)}
 
 
 def sett():
@@ -1009,12 +1018,27 @@ def myips():
     return {x for x in o if x not in ('127.0.0.1', '::1')}
 
 
+CHG = {}          # 변경 이력 읽기: 사용자별 진행 건수와 멈춤 신호
+
+
+@need('viewer')
+async def changes_stop(r):
+    p = CHG.get(r['u']['name'])
+    if p: p['stop'] = True
+    return J({'ok': 1})
+
+
+@need('viewer')
+async def changes_prog(r): return J({'n': (CHG.get(r['u']['name']) or {}).get('n', 0)})
+
+
 @need('viewer')
 async def changes(r):
     """최근 변경과 알람 — vCenter 이벤트, NSX 설정 변경, NSX 알람, 이 프로그램의 작업을 한 시간축으로 모은다."""
     f = await ready(); mn = min(10080, max(5, int(r.query.get('min', 60)))); now = time.time(); a = now - mn * 60; out, err = [], []; own = r.query.get('own') == '1'; me_ = myips(); hid = [0]
+    u_ = r['u']['name']; P_ = CHG[u_] = {'stop': False, 'n': 0}
     def vc(i, v):
-        v.cut = 0; E = v.events(a, now + 5)
+        v.cut = 0; E = v.events(a, now + 5, stop=lambda: P_['stop'], prog=lambda n: P_.__setitem__('n', P_['n'] + n))
         if v.cut: err.append('vCenter %s: more than 100,000 events in this range; only the oldest 100,000 are shown. Choose a shorter range' % (v.c.get('name') or v.c['addr']))
         for e in E:
             x = e['k'].lower(); sev = 'bad' if 'problem' in x or 'error' in e['s'] or 'lost' in x or 'disconnected' in x or 'fail' in x else 'warn' if 'alarm' in x or 'warning' in e['s'] else 'info'
@@ -1047,10 +1071,157 @@ async def changes(r):
             try: j.result(90)
             except Exception as e: err.append('%s: %s' % (n, str(e) or 'no answer within 90 s. Choose a shorter range'))
         out.sort(key=lambda z: -z['t']); return {'rows': out[:5000], 'total': len(out), 'err': err, 'hidden': hid[0]}
-    return J(await off(go))
+    try: res = await off(go)
+    finally: CHG.pop(u_, None)
+    if P_['stop']: res['err'].insert(0, 'Stopped by you. Only what was read before stopping is shown.')
+    return J(res)
 
 
 LOGS = {'edge': [('syslog', 'syslog', '/var/log/syslog'), ('kern', 'kern.log', '/var/log/kern.log'), ('auth', 'auth.log', '/var/log/auth.log')], 'host': [('vmk', 'vmkernel', '/var/log/vmkernel.log'), ('vob', 'vobd', '/var/log/vobd.log'), ('hostd', 'hostd', '/var/log/hostd.log'), ('nsx', 'nsx-syslog', '/var/log/nsx-syslog.log'), ('dfw', 'dfwpktlogs', '/var/log/dfwpktlogs.log')]}
+
+
+@need('viewer')
+async def dcmd_cat(r):
+    """Device Commands 목록과 인자 설명"""
+    return J({'cat': [{'dev': d, 'cat': c, 'cmd': m, 'd': t} for d, c, m, t in cmdlib.CAT], 'args': cmdlib.ARGS})
+
+
+@need('operator')
+async def dcmd_args(r):
+    """인자 자동 채움 값. 호스트는 조회 명령 한 번으로 vmnic, TEP vmk, 포트, DFW 필터를 읽는다. Edge는 인벤토리에서."""
+    x = target(r)
+    if x['kind'] == 'edge':
+        K = x.get('children') or []
+        return J({'pport': [[c['name'], 'Fast path port'] for c in K if c.get('kind') == 'pport'],
+                  'lif': [[c['lif'], '%s / %s' % (g['name'], c['name'])] for g in K for c in g.get('children') or [] if c.get('lif')]})
+    if x['kind'] != 'host': raise ValueError('Select an Edge or a host')
+    o = await off(lambda: fab().pick(x).ssh('host', x['ip']).run(cmdlib.GATHER, timeout=40))
+    return J(cmdlib.host_args(o))
+
+
+@need('operator')
+async def dcmd(r):
+    """Edge root, ESX root 조회 명령. 허용한 프로그램의 읽기 동작만 실행한다(cmdlib.check)."""
+    b = await r.json(); x = (await ready()).idx.get(str(b.get('id')))
+    if not x or x['kind'] not in ('edge', 'host'): raise ValueError('Select an Edge or a host')
+    c = cmdlib.check(x['kind'], str(b.get('cmd', ''))); S.audit(r['u']['name'], 'dev.cmd', device=x['name'], cmd=c); t = time.time()
+    o = await off(lambda: fab().pick(x).ssh('edgeroot' if x['kind'] == 'edge' else 'host', x['ip']).run(c, timeout=70))
+    return J({'out': o[-2000000:], 'cost': round(time.time() - t, 2), 'cmd': c})
+
+
+@need('operator')
+async def numarate(r):
+    """호스트 NUMA 이동 측정: 정한 시간 동안 VM별 이동 횟수 추이와 판정(조회 명령만)"""
+    import numa
+    b = await r.json(); x = (await ready()).idx.get(str(b.get('id')))
+    if not x or x['kind'] != 'host': raise ValueError('Select a host')
+    secs = max(30, min(600, int(b.get('secs', 60)))); step = 10 if secs <= 300 else 20
+    S.audit(r['u']['name'], 'numa.rate', host=x['name'], seconds=secs)
+    o = await off(lambda: fab().pick(x).ssh('host', x['ip']).run(numa.rate_cmd(secs, step), timeout=secs + 40))
+    return J(numa.rate(o))
+
+
+TERMS, TERMMAX = {}, 4 * 3600          # 웹 터미널 세션. 한 세션은 최대 4시간
+TERMK = {'edge': 'Edge CLI (admin)', 'edgeroot': 'Edge root', 'host': 'ESX root', 'mgr': 'NSX Manager CLI (admin)'}
+
+
+def termdir():
+    d = os.path.join(S.root, 'term'); os.makedirs(d, mode=0o700, exist_ok=True); return d
+
+
+@need('admin')
+async def term(r):
+    """웹 SSH 터미널. 설정에서 켠 경우에만 admin이 연다. 입력한 줄은 감사 로그에, 화면 전체는 세션 기록 파일에 남긴다."""
+    st_ = sett()
+    if not st_.get('term_on'): raise ValueError('The terminal is turned off. An administrator can turn it on in Administration › Settings')
+    x = target(r); k = r.query.get('login', '')
+    if k not in {'edge': ('edge', 'edgeroot'), 'host': ('host',), 'mgr': ('mgr',)}.get(x['kind'], ()): raise ValueError('This login cannot be used for this device')
+    cols, rows = max(40, min(400, int(r.query.get('cols', 120)))), max(10, min(200, int(r.query.get('rows', 32))))
+    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1 << 20); await ws.prepare(r)
+    sid, who, idle = secrets.token_hex(4), r['u']['name'], st_['term_idle'] * 60
+    fn = os.path.join(termdir(), '%s-%s-%s.log' % (time.strftime('%Y%m%d-%H%M%S'), re.sub(r'[^\w.-]', '_', x['name'])[:40], sid))
+    T = TERMS[sid] = {'id': sid, 'dev': x['name'], 'login': TERMK[k], 'who': who, 'since': time.time(), 'last': time.time(), 'stop': False, 'file': os.path.basename(fn), 'ch': None}
+    S.audit(who, 'term.open', device=x['name'], login=TERMK[k], session=sid); L = asyncio.get_running_loop(); q = asyncio.Queue(4000)
+    def put(m):
+        try: q.put_nowait(m)
+        except asyncio.QueueFull: pass
+    def work():
+        s = ch = None; lf = open(fn, 'ab')
+        try:
+            g = fab().pick(x)
+            if k == 'mgr': import devices; s = devices.SSH(S, x.get('ip') or g.c['manager'], g.c['nsx_user'], g.c['nsx_pw']); s.kind = 'mgr'
+            else: s = g.fresh(k, x['ip'])
+            ch = s.channel(); ch.get_pty('xterm-256color', cols, rows); ch.invoke_shell(); ch.settimeout(1); T['ch'] = ch
+            lf.write(('# VitalOne terminal %s  %s  %s  %s\n' % (sid, who, x['name'], TERMK[k])).encode()); L.call_soon_threadsafe(put, {'ok': TERMK[k]})
+            while not T['stop']:
+                try: d = ch.recv(65536)
+                except (TimeoutError, socket.timeout):
+                    if time.time() - T['last'] > idle: L.call_soon_threadsafe(put, {'error': 'Closed after %d minutes without input' % (idle // 60)}); break
+                    if time.time() - T['since'] > TERMMAX: L.call_soon_threadsafe(put, {'error': 'Closed after the 4-hour limit'}); break
+                    continue
+                if not d: break
+                lf.write(d); L.call_soon_threadsafe(put, d)
+        except Exception as e: L.call_soon_threadsafe(put, {'error': str(e) or type(e).__name__})
+        finally:
+            for z in (ch, s):
+                try: z and z.close()
+                except Exception: pass
+            lf.close(); L.call_soon_threadsafe(put, None)
+    L.run_in_executor(None, work); tok = r.cookies.get('nt', ''); line = ['']
+    async def rd():
+        async for m in ws:
+            if m.type != WSMsgType.TEXT: continue
+            try: j = json.loads(m.data)
+            except ValueError: continue
+            ch = T['ch']
+            if 'r' in j and ch:
+                try: ch.resize_pty(max(40, min(400, int(j['r'][0]))), max(10, min(200, int(j['r'][1]))))
+                except Exception: pass
+            d = str(j.get('d') or '')
+            if not d or not ch: continue
+            T['last'] = time.time(); await off(ch.send, d)
+            if d.startswith('\x1b'): continue                  # 화살표 · 기능 키
+            for z in d:
+                if z in '\r\n':
+                    if line[0].strip(): S.audit(who, 'term.cmd', device=x['name'], session=sid, cmd=line[0][:500])
+                    line[0] = ''
+                elif z in '\x7f\b': line[0] = line[0][:-1]
+                elif z == '\x03': line[0] = ''
+                elif z >= ' ': line[0] += z
+        T['stop'] = True
+    t = asyncio.create_task(rd())
+    try:
+        while not ws.closed and S.who(tok) and not T['stop']:
+            try: m = await asyncio.wait_for(q.get(), 20)
+            except asyncio.TimeoutError: continue
+            if m is None: break
+            await (ws.send_bytes(m) if isinstance(m, bytes) else ws.send_json(m))
+    finally:
+        T['stop'] = True; t.cancel(); TERMS.pop(sid, None)
+        S.audit(who, 'term.close', device=x['name'], session=sid, minutes=round((time.time() - T['since']) / 60, 1))
+        if not ws.closed: await ws.close()
+    return ws
+
+
+@need('admin')
+async def term_logs(r):
+    """세션 기록 파일 목록. 감사 로그 보관 기간이 지나면 지운다."""
+    d = termdir(); lim = time.time() - sett()['audit_days'] * 86400; out = []
+    for n in sorted(os.listdir(d), reverse=True):
+        p_ = os.path.join(d, n); st = os.stat(p_)
+        if st.st_mtime < lim: os.unlink(p_); continue
+        out.append({'name': n, 'size': st.st_size, 't': st.st_mtime})
+    return J({'logs': out[:500], 'on': sett()['term_on'], 'open': [{k: v for k, v in z.items() if k != 'ch'} for z in TERMS.values()]})
+
+
+@need('admin')
+async def term_log(r):
+    n = r.match_info['name']
+    if not re.match(r'^[\w.-]+\.log$', n): raise ValueError('Invalid name')
+    p_ = os.path.join(termdir(), n)
+    if not os.path.exists(p_): raise ValueError('Not found')
+    S.audit(r['u']['name'], 'term.download', file=n)
+    return web.FileResponse(p_, headers={'Content-Disposition': 'attachment; filename="%s"' % n.replace('.log', '.txt'), 'Content-Type': 'text/plain; charset=utf-8'})
 
 
 @need('operator')
@@ -1468,6 +1639,7 @@ async def halt_all(quiet=False):
                 if not quiet: await w.send_json({'t': time.time(), 'stopped': 'Stopped in Running Tasks (Stop all)'})
                 await w.close()
             except Exception: pass
+    for z in TERMS.values(): z['stop'] = True
     LIVE.clear()                                     # 읽기 고리가 바로 끝나고 실행 중인 작업에서도 바로 빠진다
     if not quiet:
         for k in list(core_live()): CORESTOP[k] = time.time(); n['live'] += 1
@@ -1522,6 +1694,7 @@ def act_state():
     live = [{'id': 'live:' + i, 'name': nm_(i), 'kind': 'esxtop' if i.startswith('top:') else 'Live values', 'viewers': len(w), 'who': WHO.get(i, ''), 'since': SINCE.get(i), 'rec': (('top', i[4:]) if i.startswith('top:') else ('live', i)) in REC.on} for i, w in LIVE.items()]
     live += [{'id': 'core:%s|%s' % (e, u), 'name': nm_(e), 'kind': 'Edge Cores', 'viewers': 1, 'who': u, 'since': v['since'], 'rec': ('core', e) in REC.on} for (e, u), v in core_live().items()]
     live += [{'id': 'col:' + d['id'], 'name': ', '.join(o['name'] for o in d['objs']), 'kind': 'Timed collection', 'viewers': 0, 'who': d['who'], 'since': d['t'], 'rec': True} for d in list(COL.run.values())]
+    live += [{'id': 'term:' + z['id'], 'name': z['dev'], 'kind': 'Terminal (%s)' % z['login'], 'viewers': 1, 'who': z['who'], 'since': z['since'], 'rec': False} for z in list(TERMS.values())]
     caps = [{'id': d['id'], 'who': d['who'], 'points': len(d['points']), 'left': max(0, round(d['t'] + d['secs'] - now)), 'since': d['t']} for d in C.run.values()]
     jobs = [dict(j, name=nm.get(j['dev'], j['dev'])) for j in JOBS.rows()]
     spans = [{'dev': nm.get(x['edge'], x['edge']), 'sid': x['sid']} for x in S.q('select * from span')]
@@ -1548,6 +1721,7 @@ async def act_post(r):
             elif k.startswith('core:'):
                 e, _, u = k[5:].partition('|'); CORESTOP[(e, u)] = time.time(); CORE.pop((e, u), None); await off(REC.stop, [('core', e)]); n += 1
             elif k.startswith('col:'): COL.stop(k[4:]); n += 1
+            elif k.startswith('term:') and k[5:] in TERMS: TERMS[k[5:]]['stop'] = True; n += 1
             elif k.startswith('cap:') and k[4:] in C.run: C.run[k[4:]]['stop'] = True; n += 1
         S.audit(r['u']['name'], 'activity.stop', n=n); return J({'stopped': n, 'state': act_state()})
     elif b.get('action') == 'close_idle':                     # 지금 아무 작업도 쓰지 않는 연결을 자동 종료 시간을 기다리지 않고 닫는다
@@ -1591,7 +1765,7 @@ def app():
     g('/api/cap/{cid}/compare', cap_compare); g('/api/cap/{cid}/zip', cap_zip); g('/api/cap/{cid}/{n:\\d+}/packets', cap_packets); g('/api/cap/{cid}/{n:\\d+}.pcap', cap_file)
     g('/api/views/{id}', views); g('/api/view/{id}/{v}', view); g('/api/health', health); g('/api/health/progress', health_prog); p('/api/health', health_cancel); g('/api/find', find); g('/api/diagnose', diagnose); p('/api/tep', tep); p('/api/trace', trace); g('/api/calls', calls); g('/api/collect', col_list); p('/api/collect', col_post); g('/api/collect/{id}', col_get)
     g('/api/cap/{cid}/{n:\\d+}/tcp', cap_tcp); g('/api/hostkeys', hostkeys); p('/api/hostkeys', hostkeys); p('/api/password', password)
-    g('/api/data', data_get); p('/api/data', data_post); g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); g('/api/devlogin', devlogin); p('/api/devlogin', devlogin); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/alerts', alerts_get); p('/api/alerts', alerts_post); g('/api/notify', notify_get); p('/api/notify', notify_post); p('/api/xlsx', xlsx_post); g('/api/rec/on', rec_on); g('/api/rec/space', rec_space); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/state/{id:[0-9a-f]{8}}', st_get); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); p('/api/watch', watch_post); g('/api/logical', logical); g('/api/focus', focus_get); p('/api/focus', focus_put); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); p('/api/vcenter', vc_put); p('/api/nsxinst', nsx_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
+    g('/api/data', data_get); p('/api/data', data_post); g('/api/conf', conf_get); p('/api/conf', conf_put); p('/api/unlock', unlock); g('/api/devlogin', devlogin); p('/api/devlogin', devlogin); p('/api/edgecli', edgecli); g('/api/hostload/{id}', loadhost); g('/api/ips', iplist); g('/api/sync', sync_get); g('/api/activity', act_get); p('/api/activity', act_post); p('/api/sync', sync_post); g('/api/met', met_objs); g('/api/met/get', met_get); g('/api/met/export', met_export); g('/api/rec/zip', rec_zip); g('/api/alerts', alerts_get); p('/api/alerts', alerts_post); g('/api/notify', notify_get); p('/api/notify', notify_post); p('/api/xlsx', xlsx_post); g('/api/rec/on', rec_on); g('/api/rec/space', rec_space); g('/api/rec', rec_list); p('/api/rec', rec_post); g('/api/rec/{id}', rec_get); g('/api/rec/{id}/at', rec_at); g('/api/rec/{id}/csv', rec_csv); g('/api/conn', conn); g('/api/policy/{k}', policy); g('/api/changes', changes); p('/api/changes/stop', changes_stop); g('/api/changes/progress', changes_prog); g('/api/tail/{id}', tail); g('/api/logs', logs); g('/api/state', st_list); p('/api/state', st_new); g('/api/state/diff', st_diff); g('/api/state/{id:[0-9a-f]{8}}', st_get); g('/api/examples', examples); g('/api/pk/{cid}/{n:\\d+|all}/{w}', pk); p('/api/pkup', pk_up); g('/api/settings', set_get); p('/api/settings', set_put); g('/api/banner', banner); g('/api/tls', tls); p('/api/tls', tls); g('/api/about', about); g('/api/bundle', bundle); p('/api/need', capneed); g('/api/cores/{id}', edgecores); p('/api/watch', watch_post); g('/api/logical', logical); g('/api/focus', focus_get); p('/api/focus', focus_put); g('/api/probe', probe); g('/api/last', last); p('/api/edgeload', edgeload); g('/api/dcmd/cat', dcmd_cat); g('/api/dcmd/args/{id}', dcmd_args); p('/api/dcmd', dcmd); p('/api/numarate', numarate); g('/api/term/{id}', term); g('/api/termlogs', term_logs); g('/api/termlog/{name}', term_log); p('/api/vcenter', vc_put); p('/api/nsxinst', nsx_put); p('/api/validate', validate); g('/api/users', users); p('/api/users', users); g('/api/audit', audit); return a
 
 
 if __name__ == '__main__':

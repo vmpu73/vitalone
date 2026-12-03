@@ -1,0 +1,1538 @@
+[
+[
+"bfd log get",
+"bfd log get [OPTIONS]"
+],
+[
+"bfd log set",
+"bfd log set [OPTIONS]"
+],
+[
+"bfd sessions list",
+"bfd sessions list [OPTIONS]"
+],
+[
+"bfd stats get",
+"bfd stats get [OPTIONS]"
+],
+[
+"discovery get",
+"discovery get [OPTIONS] DVS"
+],
+[
+"discovery set",
+"discovery set [OPTIONS] DVS"
+],
+[
+"ens action list",
+"ens action list [OPTIONS]"
+],
+[
+"ens action query",
+"ens action query [OPTIONS]"
+],
+[
+"ens advstats clear",
+"ens advstats clear [OPTIONS]"
+],
+[
+"ens advstats get",
+"ens advstats get [OPTIONS]"
+],
+[
+"ens advstats get-counters",
+"ens advstats get-counters [OPTIONS]"
+],
+[
+"ens advstats set",
+"ens advstats set [OPTIONS]"
+],
+[
+"ens bulkCT get",
+"ens bulkCT get [OPTIONS]"
+],
+[
+"ens bulkCT set",
+"ens bulkCT set [OPTIONS]"
+],
+[
+"ens decap-table dump",
+"ens decap-table dump [OPTIONS]"
+],
+[
+"ens dev affinity list",
+"ens dev affinity list [OPTIONS]"
+],
+[
+"ens dev affinity set",
+"ens dev affinity set [OPTIONS]"
+],
+[
+"ens dscp get",
+"ens dscp get [OPTIONS]"
+],
+[
+"ens dscp set",
+"ens dscp set [OPTIONS]"
+],
+[
+"ens flow-stats get",
+"ens flow-stats get [OPTIONS]"
+],
+[
+"ens flow-stats processed-get",
+"ens flow-stats processed-get [OPTIONS]"
+],
+[
+"ens flow-table aging get",
+"ens flow-table aging get [OPTIONS]"
+],
+[
+"ens flow-table aging set",
+"ens flow-table aging set [OPTIONS]"
+],
+[
+"ens flow-table clear",
+"ens flow-table clear [OPTIONS]"
+],
+[
+"ens flow-table dump",
+"ens flow-table dump [OPTIONS]"
+],
+[
+"ens flow-table set",
+"ens flow-table set [OPTIONS]"
+],
+[
+"ens flow-table size get",
+"ens flow-table size get [OPTIONS]"
+],
+[
+"ens flow-table size set",
+"ens flow-table size set [OPTIONS]"
+],
+[
+"ens flow-table timeout get",
+"ens flow-table timeout get [OPTIONS]"
+],
+[
+"ens flow-table timeout set",
+"ens flow-table timeout set [OPTIONS]"
+],
+[
+"ens fpo delay-ct-ol get",
+"ens fpo delay-ct-ol get [OPTIONS]"
+],
+[
+"ens fpo delay-ct-ol set",
+"ens fpo delay-ct-ol set [OPTIONS]"
+],
+[
+"ens fpo flow-stats get",
+"ens fpo flow-stats get [OPTIONS]"
+],
+[
+"ens fpo flow-stats set",
+"ens fpo flow-stats set [OPTIONS]"
+],
+[
+"ens fpo get",
+"ens fpo get [OPTIONS]"
+],
+[
+"ens fpo offload-flows get",
+"ens fpo offload-flows get [OPTIONS]"
+],
+[
+"ens fpo offload-flows set",
+"ens fpo offload-flows set [OPTIONS]"
+],
+[
+"ens fpo offload-ping get",
+"ens fpo offload-ping get [OPTIONS]"
+],
+[
+"ens fpo offload-ping set",
+"ens fpo offload-ping set [OPTIONS]"
+],
+[
+"ens fpo portflow dump",
+"ens fpo portflow dump [OPTIONS]"
+],
+[
+"ens fpo reval get",
+"ens fpo reval get [OPTIONS]"
+],
+[
+"ens fpo reval set",
+"ens fpo reval set [OPTIONS]"
+],
+[
+"ens fpo set",
+"ens fpo set [OPTIONS]"
+],
+[
+"ens fpo stats get",
+"ens fpo stats get [OPTIONS]"
+],
+[
+"ens fpo status get",
+"ens fpo status get [OPTIONS]"
+],
+[
+"ens fpoctx queryMgr",
+"ens fpoctx queryMgr [OPTIONS]"
+],
+[
+"ens hwflow destroy",
+"ens hwflow destroy [OPTIONS]"
+],
+[
+"ens latency lcore clear",
+"ens latency lcore clear [OPTIONS]"
+],
+[
+"ens latency lcore dump",
+"ens latency lcore dump [OPTIONS]"
+],
+[
+"ens latency lcore dumpandclear",
+"ens latency lcore dumpandclear [OPTIONS]"
+],
+[
+"ens latency lcore get",
+"ens latency lcore get [OPTIONS]"
+],
+[
+"ens latency lcore logchannel get",
+"ens latency lcore logchannel get [OPTIONS]"
+],
+[
+"ens latency lcore logchannel set",
+"ens latency lcore logchannel set [OPTIONS]"
+],
+[
+"ens latency lcore logchannel tunable get",
+"ens latency lcore logchannel tunable get [OPTIONS]"
+],
+[
+"ens latency lcore logchannel tunable set",
+"ens latency lcore logchannel tunable set [OPTIONS]"
+],
+[
+"ens latency lcore set",
+"ens latency lcore set [OPTIONS]"
+],
+[
+"ens latency system clear",
+"ens latency system clear [OPTIONS]"
+],
+[
+"ens latency system dump",
+"ens latency system dump [OPTIONS]"
+],
+[
+"ens latency system dumpandclear",
+"ens latency system dumpandclear [OPTIONS]"
+],
+[
+"ens latency system set",
+"ens latency system set [OPTIONS]"
+],
+[
+"ens mirror l3span-record get",
+"ens mirror l3span-record get [OPTIONS]"
+],
+[
+"ens p4 app get",
+"ens p4 app get [OPTIONS]"
+],
+[
+"ens p4 app set",
+"ens p4 app set [OPTIONS]"
+],
+[
+"ens p4 dscp get",
+"ens p4 dscp get [OPTIONS]"
+],
+[
+"ens p4 dscp set",
+"ens p4 dscp set [OPTIONS]"
+],
+[
+"ens p4 emuport add",
+"ens p4 emuport add [OPTIONS]"
+],
+[
+"ens p4 emuport list",
+"ens p4 emuport list [OPTIONS]"
+],
+[
+"ens p4 emuport update",
+"ens p4 emuport update [OPTIONS]"
+],
+[
+"ens p4 flow opsstats get",
+"ens p4 flow opsstats get [OPTIONS]"
+],
+[
+"ens p4 hostpf get",
+"ens p4 hostpf get [OPTIONS]"
+],
+[
+"ens p4 hostpf set",
+"ens p4 hostpf set [OPTIONS]"
+],
+[
+"ens p4 hwtable cacheinval",
+"ens p4 hwtable cacheinval [OPTIONS]"
+],
+[
+"ens p4 hwtable ct get",
+"ens p4 hwtable ct get [OPTIONS]"
+],
+[
+"ens p4 hwtable dump",
+"ens p4 hwtable dump [OPTIONS]"
+],
+[
+"ens p4 hwtable list",
+"ens p4 hwtable list [OPTIONS]"
+],
+[
+"ens p4 lifport add",
+"ens p4 lifport add [OPTIONS]"
+],
+[
+"ens p4 lifport list",
+"ens p4 lifport list [OPTIONS]"
+],
+[
+"ens p4 lifport update",
+"ens p4 lifport update [OPTIONS]"
+],
+[
+"ens p4 loglevel get",
+"ens p4 loglevel get [OPTIONS]"
+],
+[
+"ens p4 loglevel set",
+"ens p4 loglevel set [OPTIONS]"
+],
+[
+"ens p4 mirror-table dump",
+"ens p4 mirror-table dump [OPTIONS]"
+],
+[
+"ens p4 per-port-mirror-table dump",
+"ens p4 per-port-mirror-table dump [OPTIONS]"
+],
+[
+"ens p4 port delete",
+"ens p4 port delete [OPTIONS]"
+],
+[
+"ens p4 port list",
+"ens p4 port list [OPTIONS]"
+],
+[
+"ens p4 port update",
+"ens p4 port update [OPTIONS]"
+],
+[
+"ens p4 rssoverride get",
+"ens p4 rssoverride get [OPTIONS]"
+],
+[
+"ens p4 rssoverride set",
+"ens p4 rssoverride set [OPTIONS]"
+],
+[
+"ens p4 stats ct get",
+"ens p4 stats ct get [OPTIONS]"
+],
+[
+"ens p4 stats flow get",
+"ens p4 stats flow get [OPTIONS]"
+],
+[
+"ens p4 stats lif get",
+"ens p4 stats lif get [OPTIONS]"
+],
+[
+"ens p4 stats p4e get",
+"ens p4 stats p4e get [OPTIONS]"
+],
+[
+"ens p4 stats p4i get",
+"ens p4 stats p4i get [OPTIONS]"
+],
+[
+"ens p4 stats port get",
+"ens p4 stats port get [OPTIONS]"
+],
+[
+"ens p4 table ctstate get",
+"ens p4 table ctstate get [OPTIONS]"
+],
+[
+"ens p4 table ctstats get",
+"ens p4 table ctstats get [OPTIONS]"
+],
+[
+"ens p4 table dscpconf get",
+"ens p4 table dscpconf get [OPTIONS]"
+],
+[
+"ens p4 table flowinfo get",
+"ens p4 table flowinfo get [OPTIONS]"
+],
+[
+"ens p4 table flowkey get",
+"ens p4 table flowkey get [OPTIONS]"
+],
+[
+"ens p4 table flowrewrite get",
+"ens p4 table flowrewrite get [OPTIONS]"
+],
+[
+"ens p4 table input get",
+"ens p4 table input get [OPTIONS]"
+],
+[
+"ens p4 table ipfix get",
+"ens p4 table ipfix get [OPTIONS]"
+],
+[
+"ens p4 table l2flowkey get",
+"ens p4 table l2flowkey get [OPTIONS]"
+],
+[
+"ens p4 table l2seg get",
+"ens p4 table l2seg get [OPTIONS]"
+],
+[
+"ens p4 table lifstats get",
+"ens p4 table lifstats get [OPTIONS]"
+],
+[
+"ens p4 table mirror get",
+"ens p4 table mirror get [OPTIONS]"
+],
+[
+"ens p4 table mirrorl3 get",
+"ens p4 table mirrorl3 get [OPTIONS]"
+],
+[
+"ens p4 table muxvlan get",
+"ens p4 table muxvlan get [OPTIONS]"
+],
+[
+"ens p4 table output get",
+"ens p4 table output get [OPTIONS]"
+],
+[
+"ens p4 table p4estats get",
+"ens p4 table p4estats get [OPTIONS]"
+],
+[
+"ens p4 table p4istats get",
+"ens p4 table p4istats get [OPTIONS]"
+],
+[
+"ens p4 table portstats get",
+"ens p4 table portstats get [OPTIONS]"
+],
+[
+"ens p4 table regmac get",
+"ens p4 table regmac get [OPTIONS]"
+],
+[
+"ens p4 table tunnelrewrite get",
+"ens p4 table tunnelrewrite get [OPTIONS]"
+],
+[
+"ens p4 table tunnelsa get",
+"ens p4 table tunnelsa get [OPTIONS]"
+],
+[
+"ens p4 table tunnelterminate get",
+"ens p4 table tunnelterminate get [OPTIONS]"
+],
+[
+"ens p4 table uplinkmap get",
+"ens p4 table uplinkmap get [OPTIONS]"
+],
+[
+"ens p4 table vlanmap get",
+"ens p4 table vlanmap get [OPTIONS]"
+],
+[
+"ens p4 uk-latency dump",
+"ens p4 uk-latency dump [OPTIONS]"
+],
+[
+"ens p4 uk-latency set",
+"ens p4 uk-latency set [OPTIONS]"
+],
+[
+"ens port conf get",
+"ens port conf get [OPTIONS]"
+],
+[
+"ens port list",
+"ens port list [OPTIONS]"
+],
+[
+"ens port lro",
+"ens port lro [OPTIONS]"
+],
+[
+"ens port mactable add",
+"ens port mactable add [OPTIONS]"
+],
+[
+"ens port mactable clear",
+"ens port mactable clear [OPTIONS]"
+],
+[
+"ens port mactable del",
+"ens port mactable del [OPTIONS]"
+],
+[
+"ens port mactable list",
+"ens port mactable list [OPTIONS]"
+],
+[
+"ens port migrate",
+"ens port migrate [OPTIONS]"
+],
+[
+"ens port netq get",
+"ens port netq get [OPTIONS]"
+],
+[
+"ens port netq migrate",
+"ens port netq migrate [OPTIONS]"
+],
+[
+"ens port stats get",
+"ens port stats get [OPTIONS]"
+],
+[
+"ens port teaming get",
+"ens port teaming get [OPTIONS]"
+],
+[
+"ens port unpin",
+"ens port unpin [OPTIONS]"
+],
+[
+"ens prp config clear",
+"ens prp config clear [OPTIONS]"
+],
+[
+"ens prp config get",
+"ens prp config get [OPTIONS]"
+],
+[
+"ens prp config set",
+"ens prp config set [OPTIONS]"
+],
+[
+"ens prp node get",
+"ens prp node get [OPTIONS]"
+],
+[
+"ens prp node list",
+"ens prp node list [OPTIONS]"
+],
+[
+"ens prp stats hashtable get",
+"ens prp stats hashtable get [OPTIONS]"
+],
+[
+"ens prp stats lcore clear",
+"ens prp stats lcore clear [OPTIONS]"
+],
+[
+"ens prp stats lcore list",
+"ens prp stats lcore list [OPTIONS]"
+],
+[
+"ens prp stats node list",
+"ens prp stats node list [OPTIONS]"
+],
+[
+"ens prp stats vdan list",
+"ens prp stats vdan list [OPTIONS]"
+],
+[
+"ens prp tunable get",
+"ens prp tunable get [OPTIONS]"
+],
+[
+"ens prp tunable set",
+"ens prp tunable set [OPTIONS]"
+],
+[
+"ens prp vdan del",
+"ens prp vdan del [OPTIONS]"
+],
+[
+"ens prp vdan get",
+"ens prp vdan get [OPTIONS]"
+],
+[
+"ens prp vdan list",
+"ens prp vdan list [OPTIONS]"
+],
+[
+"ens prp vdan set",
+"ens prp vdan set [OPTIONS]"
+],
+[
+"ens refresh-pkt get",
+"ens refresh-pkt get [OPTIONS]"
+],
+[
+"ens refresh-pkt set",
+"ens refresh-pkt set [OPTIONS]"
+],
+[
+"ens rep-port-stats get",
+"ens rep-port-stats get [OPTIONS]"
+],
+[
+"ens slowpath-ethertype get",
+"ens slowpath-ethertype get [OPTIONS]"
+],
+[
+"ens slowpath-ethertype set",
+"ens slowpath-ethertype set [OPTIONS]"
+],
+[
+"ens switch RTvswitch get",
+"ens switch RTvswitch get [OPTIONS]"
+],
+[
+"ens switch RTvswitch set",
+"ens switch RTvswitch set [OPTIONS]"
+],
+[
+"ens switch burstsize get",
+"ens switch burstsize get [OPTIONS]"
+],
+[
+"ens switch burstsize set",
+"ens switch burstsize set [OPTIONS]"
+],
+[
+"ens switch dfwL2 get",
+"ens switch dfwL2 get [OPTIONS]"
+],
+[
+"ens switch dfwL2 set",
+"ens switch dfwL2 set [OPTIONS]"
+],
+[
+"ens switch filter get",
+"ens switch filter get [OPTIONS]"
+],
+[
+"ens switch filter set",
+"ens switch filter set [OPTIONS]"
+],
+[
+"ens switch list",
+"ens switch list [OPTIONS]"
+],
+[
+"ens switch lro",
+"ens switch lro [OPTIONS]"
+],
+[
+"ens switch mactable clear",
+"ens switch mactable clear [OPTIONS]"
+],
+[
+"ens switch mactable list",
+"ens switch mactable list [OPTIONS]"
+],
+[
+"ens switch metaFlow get",
+"ens switch metaFlow get [OPTIONS]"
+],
+[
+"ens switch metaFlow set",
+"ens switch metaFlow set [OPTIONS]"
+],
+[
+"ens switch minflowlayer get",
+"ens switch minflowlayer get [OPTIONS]"
+],
+[
+"ens switch minflowlayer set",
+"ens switch minflowlayer set [OPTIONS]"
+],
+[
+"ens switch mux get",
+"ens switch mux get [OPTIONS]"
+],
+[
+"ens switch mux list",
+"ens switch mux list [OPTIONS]"
+],
+[
+"ens switch numa-team",
+"ens switch numa-team [OPTIONS]"
+],
+[
+"ens switch overlayL2Flow get",
+"ens switch overlayL2Flow get [OPTIONS]"
+],
+[
+"ens switch overlayL2Flow set",
+"ens switch overlayL2Flow set [OPTIONS]"
+],
+[
+"ens switch shadowport list",
+"ens switch shadowport list [OPTIONS]"
+],
+[
+"ens switch usePerVnicQCb get",
+"ens switch usePerVnicQCb get [OPTIONS]"
+],
+[
+"ens switch usePerVnicQCb set",
+"ens switch usePerVnicQCb set [OPTIONS]"
+],
+[
+"ens tlb debug dump all",
+"ens tlb debug dump all [OPTIONS]"
+],
+[
+"ens tlb debug dump cycles",
+"ens tlb debug dump cycles [OPTIONS]"
+],
+[
+"ens tlb debug dump itr",
+"ens tlb debug dump itr [OPTIONS]"
+],
+[
+"ens tlb debug dump last",
+"ens tlb debug dump last [OPTIONS]"
+],
+[
+"ens tlb debug dump netq",
+"ens tlb debug dump netq [OPTIONS]"
+],
+[
+"ens tlb debug dump updates",
+"ens tlb debug dump updates [OPTIONS]"
+],
+[
+"ens tlb debug flush",
+"ens tlb debug flush [OPTIONS]"
+],
+[
+"ens tlb inject",
+"ens tlb inject [OPTIONS] FILENAME"
+],
+[
+"ens tlb params",
+"ens tlb params [OPTIONS]"
+],
+[
+"ens tlb stats",
+"ens tlb stats [OPTIONS]"
+],
+[
+"ens tlb status",
+"ens tlb status [OPTIONS]"
+],
+[
+"ens uplink maclearn set",
+"ens uplink maclearn set [OPTIONS]"
+],
+[
+"ens uplink reset",
+"ens uplink reset [OPTIONS]"
+],
+[
+"ens uplink ring get",
+"ens uplink ring get [OPTIONS]"
+],
+[
+"ens uplink ring set",
+"ens uplink ring set [OPTIONS]"
+],
+[
+"ens uplink rss list",
+"ens uplink rss list [OPTIONS]"
+],
+[
+"ens uplink stats get",
+"ens uplink stats get [OPTIONS]"
+],
+[
+"ens uplink stats queue get",
+"ens uplink stats queue get [OPTIONS]"
+],
+[
+"ens uplink tx-hang get",
+"ens uplink tx-hang get [OPTIONS]"
+],
+[
+"ens uplink tx-hang set",
+"ens uplink tx-hang set [OPTIONS]"
+],
+[
+"fc disable",
+"fc disable [OPTIONS]"
+],
+[
+"fc disableThreshold get",
+"fc disableThreshold get [OPTIONS]"
+],
+[
+"fc disableThreshold set",
+"fc disableThreshold set [OPTIONS]"
+],
+[
+"fc enable",
+"fc enable [OPTIONS]"
+],
+[
+"fc expr get",
+"fc expr get [OPTIONS]"
+],
+[
+"fc expr set",
+"fc expr set [OPTIONS]"
+],
+[
+"fc flows delete",
+"fc flows delete [OPTIONS]"
+],
+[
+"fc flows get",
+"fc flows get [OPTIONS]"
+],
+[
+"fc get",
+"fc get [OPTIONS]"
+],
+[
+"fc hashStats",
+"fc hashStats [OPTIONS]"
+],
+[
+"fc inval dump",
+"fc inval dump [OPTIONS]"
+],
+[
+"fc inval entry",
+"fc inval entry [OPTIONS]"
+],
+[
+"fc inval flush",
+"fc inval flush [OPTIONS]"
+],
+[
+"fc loglevel get",
+"fc loglevel get [OPTIONS]"
+],
+[
+"fc loglevel set",
+"fc loglevel set [OPTIONS]"
+],
+[
+"fc stats get",
+"fc stats get [OPTIONS]"
+],
+[
+"fc statslevel get",
+"fc statslevel get [OPTIONS]"
+],
+[
+"fc statslevel set",
+"fc statslevel set [OPTIONS]"
+],
+[
+"healthcheck team clear",
+"healthcheck team clear [OPTIONS] DVS"
+],
+[
+"healthcheck team deploy",
+"healthcheck team deploy [OPTIONS] DVS"
+],
+[
+"healthcheck team get",
+"healthcheck team get [OPTIONS] DVS"
+],
+[
+"healthcheck team set",
+"healthcheck team set [OPTIONS] DVS"
+],
+[
+"healthcheck vlan-mtu clear",
+"healthcheck vlan-mtu clear [OPTIONS] DVS"
+],
+[
+"healthcheck vlan-mtu deploy",
+"healthcheck vlan-mtu deploy [OPTIONS] DVS"
+],
+[
+"healthcheck vlan-mtu get",
+"healthcheck vlan-mtu get [OPTIONS] DVS"
+],
+[
+"healthcheck vlan-mtu result",
+"healthcheck vlan-mtu result [OPTIONS] DVS"
+],
+[
+"healthcheck vlan-mtu set",
+"healthcheck vlan-mtu set [OPTIONS] DVS"
+],
+[
+"ipfix settings granular clear",
+"ipfix settings granular clear [OPTIONS]"
+],
+[
+"ipfix settings granular get",
+"ipfix settings granular get [OPTIONS]"
+],
+[
+"ipfix settings granular set",
+"ipfix settings granular set [OPTIONS]"
+],
+[
+"ipfix stats get",
+"ipfix stats get [OPTIONS]"
+],
+[
+"ipfix stats granular get",
+"ipfix stats granular get [OPTIONS]"
+],
+[
+"kcp cif list",
+"kcp cif list [OPTIONS]"
+],
+[
+"kcp container list",
+"kcp container list [OPTIONS]"
+],
+[
+"kcp dvs list",
+"kcp dvs list [OPTIONS]"
+],
+[
+"kcp dvs property list",
+"kcp dvs property list [OPTIONS]"
+],
+[
+"kcp status list",
+"kcp status list [OPTIONS]"
+],
+[
+"kcp uplink list",
+"kcp uplink list [OPTIONS]"
+],
+[
+"kcp vif list",
+"kcp vif list [OPTIONS]"
+],
+[
+"kcp vmknic list",
+"kcp vmknic list [OPTIONS]"
+],
+[
+"kcp vmkvif list",
+"kcp vmkvif list [OPTIONS]"
+],
+[
+"lacp add",
+"lacp add [OPTIONS] DVS"
+],
+[
+"lacp change",
+"lacp change [OPTIONS] DVS"
+],
+[
+"lacp clear",
+"lacp clear [OPTIONS] DVS"
+],
+[
+"lacp get",
+"lacp get [OPTIONS] DVS"
+],
+[
+"lacp remove",
+"lacp remove [OPTIONS] DVS"
+],
+[
+"latency config clear",
+"latency config clear [OPTIONS]"
+],
+[
+"latency config get",
+"latency config get [OPTIONS]"
+],
+[
+"latency config global get",
+"latency config global get [OPTIONS]"
+],
+[
+"latency config global set",
+"latency config global set [OPTIONS]"
+],
+[
+"latency config set",
+"latency config set [OPTIONS]"
+],
+[
+"latency data get",
+"latency data get [OPTIONS]"
+],
+[
+"latency stats get",
+"latency stats get [OPTIONS]"
+],
+[
+"livetrace port get",
+"livetrace port get [OPTIONS]"
+],
+[
+"livetrace session create",
+"livetrace session create [OPTIONS]"
+],
+[
+"livetrace session get",
+"livetrace session get [OPTIONS]"
+],
+[
+"livetrace session list",
+"livetrace session list [OPTIONS]"
+],
+[
+"netdvs dump",
+"netdvs dump [OPTIONS]"
+],
+[
+"netsched config clear",
+"netsched config clear [OPTIONS] DVS"
+],
+[
+"netsched config get",
+"netsched config get [OPTIONS] DVS"
+],
+[
+"netsched config push",
+"netsched config push [OPTIONS] DVS"
+],
+[
+"netsched config set",
+"netsched config set [OPTIONS] DVS"
+],
+[
+"netsched pools add",
+"netsched pools add [OPTIONS] DVS"
+],
+[
+"netsched pools clear",
+"netsched pools clear [OPTIONS] DVS"
+],
+[
+"netsched pools get",
+"netsched pools get [OPTIONS] DVS"
+],
+[
+"netsched pools remove",
+"netsched pools remove [OPTIONS] DVS"
+],
+[
+"netsched status get",
+"netsched status get [OPTIONS] DVS"
+],
+[
+"netsched status set",
+"netsched status set [OPTIONS] DVS"
+],
+[
+"spf spf-port connect",
+"spf spf-port connect [OPTIONS]"
+],
+[
+"spf spf-port disconnect",
+"spf spf-port disconnect [OPTIONS]"
+],
+[
+"spf stats get all",
+"spf stats get all [OPTIONS]"
+],
+[
+"spf stats get config-failures",
+"spf stats get config-failures [OPTIONS]"
+],
+[
+"spf stats get gvm",
+"spf stats get gvm [OPTIONS]"
+],
+[
+"spf stats get spf",
+"spf stats get spf [OPTIONS]"
+],
+[
+"spf stats get svm",
+"spf stats get svm [OPTIONS]"
+],
+[
+"spf status ports",
+"spf status ports [OPTIONS]"
+],
+[
+"swsec get config",
+"swsec get config [OPTIONS]"
+],
+[
+"swsec get disc_ip",
+"swsec get disc_ip [OPTIONS]"
+],
+[
+"swsec get filtered-macs",
+"swsec get filtered-macs [OPTIONS]"
+],
+[
+"swsec get ignorelist",
+"swsec get ignorelist [OPTIONS]"
+],
+[
+"swsec get stats",
+"swsec get stats [OPTIONS]"
+],
+[
+"swsec get vmtools_ip",
+"swsec get vmtools_ip [OPTIONS]"
+],
+[
+"swsec get whitelist",
+"swsec get whitelist [OPTIONS]"
+],
+[
+"swsec remove disc_ip",
+"swsec remove disc_ip [OPTIONS]"
+],
+[
+"swsec set disc_ip_timeout",
+"swsec set disc_ip_timeout [OPTIONS]"
+],
+[
+"swsec set discovery",
+"swsec set discovery [OPTIONS]"
+],
+[
+"swsec set dp_reval",
+"swsec set dp_reval [OPTIONS]"
+],
+[
+"swsec set revalidation",
+"swsec set revalidation [OPTIONS]"
+],
+[
+"swsec set spoofguard",
+"swsec set spoofguard [OPTIONS]"
+],
+[
+"traceflow config clear",
+"traceflow config clear [OPTIONS]"
+],
+[
+"traceflow config set",
+"traceflow config set [OPTIONS]"
+],
+[
+"traceflow int get",
+"traceflow int get [OPTIONS]"
+],
+[
+"traceflow int set",
+"traceflow int set [OPTIONS]"
+],
+[
+"traceflow request create",
+"traceflow request create [OPTIONS]"
+],
+[
+"traceflow stats get",
+"traceflow stats get [OPTIONS]"
+],
+[
+"vdl2 config log-level get",
+"vdl2 config log-level get [OPTIONS]"
+],
+[
+"vdl2 config log-level set",
+"vdl2 config log-level set [OPTIONS]"
+],
+[
+"vdl2 config stats-level get",
+"vdl2 config stats-level get [OPTIONS]"
+],
+[
+"vdl2 config stats-level reset",
+"vdl2 config stats-level reset [OPTIONS]"
+],
+[
+"vdl2 config stats-level set",
+"vdl2 config stats-level set [OPTIONS]"
+],
+[
+"vdl2 config vtep-expire-time get",
+"vdl2 config vtep-expire-time get [OPTIONS]"
+],
+[
+"vdl2 config vtep-expire-time set",
+"vdl2 config vtep-expire-time set [OPTIONS] TIME"
+],
+[
+"vdl2 list",
+"vdl2 list [OPTIONS]"
+],
+[
+"vdl2 network arp",
+"vdl2 network [OPTIONS] COMMAND [ARGS]..."
+],
+[
+"vdl2 network list",
+"vdl2 network [OPTIONS] COMMAND [ARGS]..."
+],
+[
+"vdl2 network mac",
+"vdl2 network [OPTIONS] COMMAND [ARGS]..."
+],
+[
+"vdl2 network port",
+"vdl2 network [OPTIONS] COMMAND [ARGS]..."
+],
+[
+"vdl2 network stats",
+"vdl2 network [OPTIONS] COMMAND [ARGS]..."
+],
+[
+"vdl2 network vtep",
+"vdl2 network [OPTIONS] COMMAND [ARGS]..."
+],
+[
+"vdl2 vmknic list",
+""
+],
+[
+"vdl2 vmknic reset",
+""
+],
+[
+"vdl2 vmknic stats",
+""
+],
+[
+"vswitch dvmirror add",
+"vswitch dvmirror add [OPTIONS]"
+],
+[
+"vswitch dvmirror clear",
+"vswitch dvmirror clear [OPTIONS]"
+],
+[
+"vswitch dvmirror list",
+"vswitch dvmirror list [OPTIONS]"
+],
+[
+"vswitch dvmirror remove",
+"vswitch dvmirror remove [OPTIONS]"
+],
+[
+"vswitch dvmirror stats get",
+"vswitch dvmirror stats get [OPTIONS]"
+],
+[
+"vswitch dvport add",
+"vswitch dvport add [OPTIONS]"
+],
+[
+"vswitch dvport remove",
+"vswitch dvport remove [OPTIONS]"
+],
+[
+"vswitch dvport team-uplink get",
+"vswitch dvport team-uplink get [OPTIONS]"
+],
+[
+"vswitch dvport vswitch info",
+"vswitch dvport vswitch info [OPTIONS]"
+],
+[
+"vswitch eth_filter clear",
+"vswitch eth_filter clear [OPTIONS]"
+],
+[
+"vswitch eth_filter get",
+"vswitch eth_filter get [OPTIONS]"
+],
+[
+"vswitch eth_filter set",
+"vswitch eth_filter set [OPTIONS]"
+],
+[
+"vswitch instance create",
+"vswitch instance create [OPTIONS] DVS"
+],
+[
+"vswitch instance destroy",
+"vswitch instance destroy [OPTIONS] DVS"
+],
+[
+"vswitch instance list",
+"vswitch instance list [OPTIONS]"
+],
+[
+"vswitch l2sec get",
+"vswitch l2sec get [OPTIONS]"
+],
+[
+"vswitch l2sec port get",
+"vswitch l2sec port get [OPTIONS]"
+],
+[
+"vswitch l2sec set",
+"vswitch l2sec set [OPTIONS]"
+],
+[
+"vswitch mac-learning all-ports get",
+"vswitch mac-learning all-ports get [OPTIONS]"
+],
+[
+"vswitch mac-learning caching clear",
+"vswitch mac-learning caching clear [OPTIONS]"
+],
+[
+"vswitch mac-learning caching set",
+"vswitch mac-learning caching set [OPTIONS]"
+],
+[
+"vswitch mac-learning clear",
+"vswitch mac-learning clear [OPTIONS]"
+],
+[
+"vswitch mac-learning get",
+"vswitch mac-learning get [OPTIONS]"
+],
+[
+"vswitch mac-learning port get",
+"vswitch mac-learning port get [OPTIONS]"
+],
+[
+"vswitch mac-learning port set",
+"vswitch mac-learning port set [OPTIONS]"
+],
+[
+"vswitch mac-learning port stats get",
+"vswitch mac-learning port stats get [OPTIONS]"
+],
+[
+"vswitch mac-learning set",
+"vswitch mac-learning set [OPTIONS]"
+],
+[
+"vswitch mac-learning stats get",
+"vswitch mac-learning stats get [OPTIONS]"
+],
+[
+"vswitch mac-table get",
+"vswitch mac-table get [OPTIONS]"
+],
+[
+"vswitch mac-table port clear",
+"vswitch mac-table port clear [OPTIONS]"
+],
+[
+"vswitch mac-table port get",
+"vswitch mac-table port get [OPTIONS]"
+],
+[
+"vswitch mac-table port set",
+"vswitch mac-table port set [OPTIONS]"
+],
+[
+"vswitch mac-table port staticlectx get",
+"vswitch mac-table port staticlectx get [OPTIONS]"
+],
+[
+"vswitch mac-table staticlectx get",
+"vswitch mac-table staticlectx get [OPTIONS]"
+],
+[
+"vswitch mac-table team get",
+"vswitch mac-table team get [OPTIONS]"
+],
+[
+"vswitch mcast_filter get",
+"vswitch mcast_filter get [OPTIONS]"
+],
+[
+"vswitch mcast_filter mode get",
+"vswitch mcast_filter mode get [OPTIONS]"
+],
+[
+"vswitch mcast_filter mode set",
+"vswitch mcast_filter mode set [OPTIONS]"
+],
+[
+"vswitch mcast_filter stats get",
+"vswitch mcast_filter stats get [OPTIONS]"
+],
+[
+"vswitch mcast_filter vswitch get",
+"vswitch mcast_filter vswitch get [OPTIONS]"
+],
+[
+"vswitch mcast_user del",
+"vswitch mcast_user del [OPTIONS]"
+],
+[
+"vswitch mcast_user port del",
+"vswitch mcast_user port del [OPTIONS]"
+],
+[
+"vswitch mcast_user port set",
+"vswitch mcast_user port set [OPTIONS]"
+],
+[
+"vswitch mcast_user set",
+"vswitch mcast_user set [OPTIONS]"
+],
+[
+"vswitch mtu get",
+"vswitch mtu get [OPTIONS]"
+],
+[
+"vswitch mtu set",
+"vswitch mtu set [OPTIONS]"
+],
+[
+"vswitch promisc list",
+"vswitch promisc list [OPTIONS]"
+],
+[
+"vswitch rarp stats get",
+"vswitch rarp stats get [OPTIONS] DVS"
+],
+[
+"vswitch runtime get",
+"vswitch runtime get [OPTIONS]"
+],
+[
+"vswitch runtime set",
+"vswitch runtime set [OPTIONS] OPTION VALUE"
+],
+[
+"vswitch sink get",
+"vswitch sink get [OPTIONS]"
+],
+[
+"vswitch sink set",
+"vswitch sink set [OPTIONS]"
+],
+[
+"vswitch svcport stats get",
+"vswitch svcport stats get [OPTIONS]"
+],
+[
+"vswitch teaming ls_policy clear",
+"vswitch teaming ls_policy clear [OPTIONS]"
+],
+[
+"vswitch teaming ls_policy get",
+"vswitch teaming ls_policy get [OPTIONS]"
+],
+[
+"vswitch teaming ls_policy query",
+"vswitch teaming ls_policy query [OPTIONS]"
+],
+[
+"vswitch teaming ls_policy set",
+"vswitch teaming ls_policy set [OPTIONS]"
+],
+[
+"vswitch teaming override clear",
+"vswitch teaming override clear [OPTIONS]"
+],
+[
+"vswitch teaming override get",
+"vswitch teaming override get [OPTIONS]"
+],
+[
+"vswitch teaming override set",
+"vswitch teaming override set [OPTIONS]"
+],
+[
+"vswitch teaming policy clear",
+"vswitch teaming policy clear [OPTIONS]"
+],
+[
+"vswitch teaming policy get",
+"vswitch teaming policy get [OPTIONS]"
+],
+[
+"vswitch teaming policy set",
+"vswitch teaming policy set [OPTIONS]"
+],
+[
+"vswitch teaming tx_uplink_always get",
+"vswitch teaming tx_uplink_always get [OPTIONS]"
+],
+[
+"vswitch teaming tx_uplink_always set",
+"vswitch teaming tx_uplink_always set [OPTIONS]"
+],
+[
+"vswitch uplink dvports add",
+"vswitch uplink dvports add [OPTIONS]"
+],
+[
+"vswitch uplink dvports clear",
+"vswitch uplink dvports clear [OPTIONS]"
+],
+[
+"vswitch uplink dvports get",
+"vswitch uplink dvports get [OPTIONS]"
+],
+[
+"vswitch uplink dvports remove",
+"vswitch uplink dvports remove [OPTIONS]"
+],
+[
+"vswitch uplink dvports set",
+"vswitch uplink dvports set [OPTIONS]"
+],
+[
+"vswitch vlan nested get",
+"vswitch vlan nested get [OPTIONS]"
+],
+[
+"vswitch vlan nested set",
+"vswitch vlan nested set [OPTIONS]"
+],
+[
+"vswitch vlan policy clear",
+"vswitch vlan policy clear [OPTIONS]"
+],
+[
+"vswitch vlan policy get",
+"vswitch vlan policy get [OPTIONS]"
+],
+[
+"vswitch vlan policy set",
+"vswitch vlan policy set [OPTIONS]"
+]
+]

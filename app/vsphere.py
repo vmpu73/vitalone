@@ -168,7 +168,7 @@ class VC:
         return out
 
 
-    def events(self, a, b, depth=0):
+    def events(self, a, b, depth=0, stop=None, prog=None):
         """시각 a~b의 이벤트. 로그인 기록은 뺀다. 이벤트 수집기로 1,000건씩 끝까지 읽는다(QueryEvents는 1,000건에서 잘린다)."""
         z = lambda t: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t))
         flt = '<filter><time><beginTime>%s</beginTime><endTime>%s</endTime></time></filter>' % (z(a), z(b)); r = []
@@ -176,8 +176,8 @@ class VC:
         try:
             self.call('RewindCollector', ('EventHistoryCollector', col))
             while True:
-                pg = list(self.call('ReadNextEvents', ('EventHistoryCollector', col), '<maxCount>1000</maxCount>')); r += pg
-                if len(pg) < 1000: break
+                pg = list(self.call('ReadNextEvents', ('EventHistoryCollector', col), '<maxCount>1000</maxCount>')); r += pg; prog and prog(len(pg))
+                if len(pg) < 1000 or stop and stop(): break
                 if len(r) >= 100000: self.cut = getattr(self, 'cut', 0) + 1; break     # 비정상적으로 많으면 멈춘다(화면에 표시)
         finally:
             try: self.call('DestroyCollector', ('EventHistoryCollector', col))

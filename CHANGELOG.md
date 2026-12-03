@@ -1,5 +1,18 @@
 # 변경 이력
 
+## 1.6.0 (2026-12-04)
+- Device Commands(Diagnose): Edge root(edge-appctl의 dpd, nsxa, rcpm)와 ESX root(sched-stats, memstats, vsish, net-stats, vsipioctl, localcli, nsxdp-cli, vmkping) 조회 명령 69개를 증상별로 묶어 설명과 함께 제공. NIC, VM별 DFW 필터, TEP, 상대 TEP, 포트 번호를 장비에서 읽어 채움. JSON 출력은 표로 표시. 직접 입력한 명령은 허용한 프로그램의 읽기 동작만 실행(clear, reset, set, start, stop, 셸 기호 차단). 명령 이름과 출력은 NSX 4.2.3 Edge VM, ESX 8.0.3에서 실측
+- Terminal(Diagnose): NSX Manager(노드별), Edge(admin, root), ESX(root) SSH 터미널을 브라우저에서 사용. 기본 꺼짐, Settings에서 켜면 관리자만 사용. 입력한 줄은 감사 로그, 세션 전체는 파일로 보관(감사 로그 보관 기간 동안), 입력이 없으면 설정한 시간(기본 15분) 뒤, 최대 4시간 뒤 종료. Running Tasks에서 확인하고 중지
+- NUMA moves over time(호스트 NUMA 탭): 1분, 5분, 10분 동안 10초 간격으로 VM별 NUMA 노드 이동 횟수를 읽어 그래프와 표, 판정(First candidate, Second candidate, Watch, CPU load is the cause)과 Numa.LocalityWeightActionAffinity 현재값 표시
+- 실시간 값의 기록 시각을 읽기 간격의 정각 격자(5초면 :00, :05, :10)로 맞춤. 1.5.x는 읽기를 마친 시각을 기록해 3초, 7초처럼 간격이 들쭉날쭉했음. 초당 값은 실제로 읽은 시각 차이로 계산. Edge DPDK 코어 값은 10초마다 새로 읽은 회차에만 기록(같은 값을 반복해 기록하지 않음)
+- 차트 View 메뉴: 툴팁과 그리는 선을 구역으로 나누고 항목마다 설명 표시. 선이 8개를 넘을 때만 그리는 선 선택, 숨긴 선이 있을 때만 다시 보이기 표시
+- NUMA 탭의 업링크와 Edge 포트 NUMA 노드: Unknown 대신 이유 표시(노드가 1개인 호스트, 장비가 알려 주지 않음)
+- NSX Manager 노드 IP를 인벤토리에 저장(노드별 터미널 접속)
+- 화면 점검(작성 의도를 모르는 검토자의 전 화면 점검) 반영: 기록하지 않을 때 View history는 View earlier recordings로 표시, Recorded Values의 범위가 현재 시각을 넘지 않고 직접 지정 범위 표시, 차트가 없으면 Export와 Remove all charts 비활성, 중복 Image 링크 삭제, 장비 응답보다 짧은 읽기 간격 비활성, 선이 하나인 차트의 View 메뉴 정리, 즐겨찾기가 비었을 때 More 메뉴 안내, Health Check 마지막 실행 시각 표시와 빈 2단계 안내, Changes 칩 묶음 구분과 0건 칩 비활성, Device Commands 입력칸 안내와 보기 전환 단추, Timed Collection 종료 시각을 시작 후 기간으로 표시, 실행 중인 작업이 없을 때 Stop all activity 안내, Boards 저장 메뉴 정리, Live Logs 시작 전 Pause 비활성, Follow stream 설명 · 잘림 · 암호화 안내, 측정 지점이 하나면 Point 선택칸 숨김, ESX Live 로그인 필요 행 버튼 통일, 용어 통일(Recorded values, Favorites)
+- Changes & Alarms: 화면 설명, 심각도 열과 종류 이름(작업 · 설정 변경, 시스템 이벤트, 알람, VitalOne 작업) 분리, 읽는 동안 vCenter 이벤트 건수 표시와 Stop reading, 3일과 7일 범위에 소요 시간 안내
+- 창 공통: 내용을 바꿔도 닫기(×) 버튼이 사라지지 않음(TCP Stream, Validate connection 등에서 로딩 표시가 남고 ×가 사라지던 문제), 장비를 부르지 않는 작업에는 장비 호출 목록을 표시하지 않음
+- 문서: 설치 · 구성 가이드의 버전 표기를 VERSION 값으로 자동 채움(1.5.1 가이드에 1.5.0이 남아 있던 문제), 설정 표 갱신
+
 ## 1.5.1 (2026-12-03)
 - 크기별 인벤토리 한도(호스트, VM, Edge, Tier-1 게이트웨이, 세그먼트, 가상 서버)를 등록한 모든 NSX의 합계로 판정. 1.5.0은 NSX마다 따로 판정해 NSX를 여러 대 등록하면 크기보다 큰 환경을 받아들일 수 있었음. vCenter 한도는 등록한 전체 vCenter 수
 - Administration › Sync Inventory의 사용량과 한도 초과 표시를 모든 NSX 합계로 표시. Administration › Settings의 크기 표에 NSX Manager 행 추가

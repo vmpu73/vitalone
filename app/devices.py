@@ -425,7 +425,7 @@ class Fabric:
         t00 = time.time()
         ver = self.nsx.get('/api/v1/node')
         tn = self.nsx.all('/api/v1/transport-nodes')
-        mgr = [{'id': 'mgr:' + n['id'], 'kind': 'mgr', 'name': n.get('display_name'), 'node': n['id']} for n in self.nsx.all('/api/v1/cluster/nodes')
+        mgr = [{'id': 'mgr:' + n['id'], 'kind': 'mgr', 'name': n.get('display_name'), 'node': n['id'], 'ip': n.get('appliance_mgmt_listen_addr') or ''} for n in self.nsx.all('/api/v1/cluster/nodes')
                if n.get('manager_role')]
         self.ecl = {}
         for k in self.nsx.all('/api/v1/edge-clusters'):
@@ -580,10 +580,12 @@ class Fabric:
                 except Exception: P = None      # root 접속이 안 되면 이 항목만 빠진다
             f = self.pool.submit(live, 'get firewall interfaces | json')
             dp = set()
-            if time.time() - pc[0] > 9.5: pc = self.perf[x['ip']] = (time.time(), live('get dataplane perfstats 1'))      # Edge 서비스 코어를 많이 써서 10초에 한 번만
+            fresh_dp = time.time() - pc[0] > 9.5
+            if fresh_dp: pc = self.perf[x['ip']] = (time.time(), live('get dataplane perfstats 1'))      # Edge 서비스 코어를 많이 써서 10초에 한 번만
             for q in next((w['CpuStats'] for w in js(pc[1]) if 'CpuStats' in w), []):
                 if not re.match(r'\d', str(q.get('usage'))): continue
-                dp.add(str(q['core'])); g['DPDK core %s %%' % q['core']] = num(q['usage']); g['DPDK core %s slowpath pps' % q['core']] = num(q.get('slowpath'))
+                dp.add(str(q['core']))
+                if fresh_dp: g['DPDK core %s %%' % q['core']] = num(q['usage']); g['DPDK core %s slowpath pps' % q['core']] = num(q.get('slowpath'))      # 새로 읽은 회차에만 기록(같은 값을 다시 찍지 않는다)
             for k in P[0] if P else ():
                 d = [m - n for m, n in zip(P[1].get(k, []), P[0][k])]
                 if k not in dp and sum(d): g['Service core %s %%' % k] = round(100 * (1 - (d[3] + d[4]) / sum(d)), 1)
