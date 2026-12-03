@@ -303,7 +303,7 @@ def find_sessions(f, q):
         t = f.topo(); z = t.locate(ip); dev = {e['id'] for e in f.tree_['edges'] if not e.get('error')}
         if z.get('hid'): dev.add(z['hid']); scope.append('VM %s (%s) on host %s: DFW of its vNIC' % (z.get('vm'), ip, z.get('host') or '?'))
         elif z.get('vm'):
-            h = next((x for x in f.tree_['hosts'] if x['name'] == z.get('host') or x['id'] == 'host:' + str(z.get('hostid') or '')), None)
+            h = next((x for x in f.tree_['hosts'] if x['name'] == z.get('host') or x['id'] == getattr(f, 'px', '') + 'host:' + str(z.get('hostid') or '')), None)
             if h and (h.get('nossh') or h.get('error')): scope.append('VM %s runs on host %s. Its distributed firewall can be read after an ESX root login to that host' % (z.get('vm'), h['name'])); login = h['id']
             else: scope.append('VM %s uses this IP but its vNIC was not found on host %s' % (z.get('vm'), z.get('host') or '?'))
         else: scope.append('No VM in the inventory uses this IP, so DFW was not searched')
@@ -394,7 +394,7 @@ class Topo:
                 m = self.vm.get(v['owner_vm_id'], {}); p = self.byport.get(v.get('lport_attachment_id'), {}); r.update(vm=m.get('display_name'), power=m.get('power_state'), host=(m.get('source') or {}).get('target_display_name'), mac=v.get('mac_address'), port=p.get('path'), hostid=m.get('host_id'))
                 self.f.ensure(m.get('host_id'))
                 n = next((x for x in walk(self.f.tree_) if x['kind'] == 'vnic' and x['vm'] == m.get('display_name') and (x.get('mac') or '').lower() == (v.get('mac_address') or '').lower()), None)
-                if n: r.update(vnic=n['id'], filter=bool(n.get('filter')), hid='host:' + (m.get('host_id') or ''), uplinks=self.uplinks(m.get('host_id'), n['portset']))
+                if n: r.update(vnic=n['id'], filter=bool(n.get('filter')), hid=getattr(self.f, 'px', '') + 'host:' + (m.get('host_id') or ''), uplinks=self.uplinks(m.get('host_id'), n['portset']))
                 break
         best = None
         for n, s in self.nets:
@@ -403,7 +403,7 @@ class Topo:
         return r
 
     def uplinks(self, hostid, ps):
-        h = self.f.idx.get('host:' + (hostid or '')); return [x['id'] for x in (h or {}).get('children', []) if x['kind'] == 'vmnic' and x['portset'] == ps]
+        h = self.f.idx.get(getattr(self.f, 'px', '') + 'host:' + (hostid or '')); return [x['id'] for x in (h or {}).get('children', []) if x['kind'] == 'vmnic' and x['portset'] == ps]
 
     def t0of(self, gw):
         if not gw: return ''
@@ -448,7 +448,7 @@ def diagnose(f, q):
                 jobs.append(bg.submit(dfw, x, who)); pt(x['id'] + '#pre', e); pt(x['id'] + '#post', e)
             else: add('warn', who + ' DFW', 'No DFW filter (in the Exclusion List or not on an NSX segment)', x['id']); pt(x['id'], e)
         else:
-            h = f.idx.get('host:' + (X.get('hostid') or '')) or {}
+            h = f.idx.get(getattr(f, 'px', '') + 'host:' + (X.get('hostid') or '')) or {}
             add('info' if h.get('nossh') else 'unk', who, 'The vNIC and DFW were not checked: ' + h['nossh'] if h.get('nossh') else 'The vNIC was not found on the host. Sync the inventory', h.get('id', '') if h.get('nossh') else '')
     def dfw(x, who):
                 try:

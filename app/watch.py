@@ -8,6 +8,16 @@ CACHE, LOCK = {}, threading.Lock()
 def logical(f):
     """동기화한 구성에서 만든 논리 객체 목록(장비 조회 없음)."""
     r = f.raw or {}; n = lambda x: x.get('display_name') or x.get('id', ''); lbn = {x['path']: n(x) for x in r.get('lbs', [])}
+    o = _logical(f, r, n, lbn); px = getattr(f, 'px', '')
+    if px:
+        def walk(x):
+            x['id'] = px + x['id']
+            for y in x.get('children', []): walk(y)
+        for x in o: walk(x)
+    return o
+
+
+def _logical(f, r, n, lbn):
     o = [{'id': 'gw:' + x['path'], 'kind': k, 'name': n(x)} for k, L in (('t0', r.get('t0', [])), ('t1', r.get('t1', []))) for x in L]
     vs = {}; pl = {x['path']: x for x in r.get('pool', [])}; used = set()
     for v in r.get('vs', []):
@@ -42,7 +52,7 @@ def read(f, ids):
     new = lambda: {'st': 'ok', 'v': {}, 's': {}, 't': time.time()}; jobs, vc, lbs = [], {}, {}
     raw = f.raw or {}; pools = {x['path']: x for x in raw.get('pool', [])}; vss = {x['path']: x for x in raw.get('vs', [])}; tn = {e['node']: e['name'] for e in f.tree_['edges'] if e.get('node')}
     for i in todo:
-        p, _, path = i.partition(':'); x = f.idx.get(i)
+        p, _, path = (i[len(f.px):] if getattr(f, 'px', '') and i.startswith(f.px) else i).partition(':'); x = f.idx.get(i)
         if x and x['kind'] in ('host', 'vm') and x.get('mo'): vc.setdefault((x['vc'], 'HostSystem' if x['kind'] == 'host' else 'VirtualMachine'), []).append(x)
         elif x and x['kind'] == 'edge' and x.get('node'): jobs.append((i, edge, (f, x)))
         elif x and x['kind'] == 'mgr': jobs.append((i, mgr, (f, x)))

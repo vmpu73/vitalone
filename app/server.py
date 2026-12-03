@@ -240,19 +240,47 @@ async def met_export(r):
     """여러 대상 · 여러 항목을 분석용 표 하나로: 첫 열 시간, 항목마다 열(대상이 여럿이면 열 이름 앞에 대상). CSV 또는 Excel(데이터 + 요약 시트)"""
     a, b = span(r); S_ = json.loads(r.query['s'])[:30]; fm = r.query.get('f', 'csv')
     if fm not in ('csv', 'xlsx'): raise ValueError('Download as CSV or Excel')
+    raw = r.query.get('raw') == '1'
     def go():
-        cols, rows = [], {}
+        cols, ser, st = [], {}, 0
         one = len({x.get('name', '') for x in S_}) <= 1
         for x in S_:
             for t, d in REC.series(x['obj'], x['kind'], a, b, 10 ** 9)['rows']:
-                row = rows.setdefault(int(round(t)), {})
                 for k, v in d.items():
                     if x.get('m') and k not in x['m']: continue
                     c = k if one else '%s · %s' % (x.get('name', ''), k)
                     if c not in cols: cols.append(c)
-                    row[c] = v
-        head = ['Time (%s)' % tzname()] + cols; R = [[fstamp(t)] + [rows[t].get(c, '') for c in cols] for t in sorted(rows)]
-        return csv_text(head, R) if fm == 'csv' else xlsx.book([('Data', head, R), ('Summary', SUMH, summary_rows(head, R))])
+                    ser.setdefault(c, []).append((t, v))
+        for c in ser: ser[c].sort(key=lambda z: z[0])
+        head = ['Time (%s)' % tzname()] + cols
+        def med(L):
+            d = sorted(L[i + 1][0] - L[i][0] for i in range(len(L) - 1) if L[i + 1][0] > L[i][0])
+            return d[len(d) // 2] if d else 0
+        iv = {c: med(ser[c]) for c in cols}
+        if raw or not cols:      # 원본 표본: 기록된 시각 그대로
+            rows = {}
+            for c in cols:
+                for t, v in ser[c]: rows.setdefault(int(round(t)), {})[c] = v
+            R = [[fstamp(t)] + [rows[t].get(c, '') for c in cols] for t in sorted(rows)]; how = 'Raw samples at the time each value was read'
+        else:      # 공통 시간 격자: 가장 촘촘한 항목의 간격, 칸마다 그 시각 직전 값(자기 간격의 1.5배 안)
+            g = [v for v in iv.values() if v > 0]; m = min(g) if g else 5
+            st = next((n for n in (1, 2, 5, 10, 15, 20, 30, 60, 120, 300, 600, 900, 1800, 3600) if n >= m * 0.9), 3600)
+            t0 = min(L[0][0] for L in ser.values() if L); t1 = max(L[-1][0] for L in ser.values() if L)
+            g0 = -(-int(t0) // st) * st; grid = list(range(g0, int(t1) + st, st)); R = []; pos = {c: 0 for c in cols}; lastv = {c: None for c in cols}
+            for gt in grid:
+                row = [fstamp(gt)]
+                for c in cols:
+                    L = ser[c]; i = pos[c]
+                    while i < len(L) and L[i][0] <= gt + 0.5: lastv[c] = L[i]; i += 1
+                    pos[c] = i; z = lastv[c]; hold = max(st, (iv[c] or st) * 1.5)
+                    row.append(z[1] if z and gt - z[0] < hold else '')
+                R.append(row)
+            while R and all(v == '' for v in R[-1][1:]): R.pop()
+            while R and all(v == '' for v in R[0][1:]): R.pop(0)
+            how = 'Every %d s. Each cell holds the latest value read at or before that time, kept for up to 1.5 x that column\'s own interval. Blank means no value in that window (reading stopped or the device did not answer)' % st
+        if fm == 'csv': return csv_text(head, R)
+        smp = [[c, round(iv[c], 1) if iv[c] else '', len(ser[c]), ('Read less often than the rows, so the same value repeats until the next read' if not raw and st and iv[c] > st * 1.2 else '')] for c in cols]
+        return xlsx.book([('Data', head, R), ('Summary', SUMH, summary_rows(head, R)), ('Sampling', ['Column', 'Read every (s)', 'Values read', 'Note'], smp + [['', '', '', ''], ['Rows', how, '', '']])])
     nm = fname('VitalOne', '-'.join(sorted({x.get('name', '') for x in S_}))[:60], time.strftime('%Y-%m-%d_%H%M', time.localtime(a)))
     S.audit(r['u']['name'], 'metrics.export', n=len(S_), f=fm); return dl(await off(go), nm, fm)
 

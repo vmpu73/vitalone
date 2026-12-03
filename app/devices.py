@@ -189,11 +189,11 @@ class NSX:
 
 class Fabric:
     """대상 트리와 장비 연결."""
-    def __init__(self, store, c):
-        self.store, self.c, self.nsx = store, c, NSX(c)
+    def __init__(self, store, c, px=''):
+        self.store, self.c, self.nsx, self.px = store, c, NSX(c), px      # px: 두 번째 NSX부터 개체 ID 앞에 붙는 인스턴스 표시(예: n2~). 첫 NSX는 빈 값이라 기존 ID 그대로
         self.conns, self.lock, self.tree_, self.idx = {}, threading.Lock(), None, {}
         self.pool, self.tops, self.perf = cf.ThreadPoolExecutor(16), {}, {}; self.sstop = threading.Event()
-        self.cache = __import__('os').path.join(store.root, 'tree.json')
+        self.cache = __import__('os').path.join(store.root, 'tree-%s.json' % px.strip('~') if px else 'tree.json')
         self.snap, self.topo_, self.raw = {}, (0, None), None
         self.stat, self.via, self.vc, self.vcinv, self.central = {}, {}, {}, {}, None
         self.mem, self.ovc, self.hlocks, self.lazy = {}, (0, None), collections.defaultdict(threading.Lock), False      # mem: 화면에서 로그인한 암호. 암호화해 저장하고 30일 뒤 지운다(재시작해도 유지)
@@ -274,12 +274,23 @@ class Fabric:
                 if c['kind'] == 'vm' and c['name'] in old: o = old.pop(c['name']); c.update({k: o[k] for k in ('id', 'vc', 'mo', 'on', 'ip', 'vcpu', 'ram') if k in o})
             x['children'] = n['children'] + list(old.values()); x['via'] = 'ssh'; x.pop('nossh', None); x.pop('lazy', None)
             def walk(y):
+                if self.px and not y['id'].startswith(self.px): y['id'] = self.px + y['id']
                 self.idx[y['id']] = y
                 for z in y.get('children', []): walk(z)
             walk(x); return x
 
+    def pfx(self):
+        """두 번째 NSX부터: 트리의 모든 개체 ID 앞에 인스턴스 표시를 붙인다(이미 붙은 것은 그대로)."""
+        if not self.tree_: return
+        self.tree_['px'] = self.px
+        if not self.px: return
+        def walk(x):
+            if not str(x.get('id', '')).startswith(self.px): x['id'] = self.px + x['id']
+            for y in x.get('children', []): walk(y)
+        for x in self.tree_.get('mgr', []) + self.tree_.get('edges', []) + self.tree_.get('hosts', []): walk(x)
+
     def ensure(self, hostid):
-        x = self.idx.get('host:' + (hostid or ''))
+        x = self.idx.get(self.px + 'host:' + (hostid or ''))
         if x and x.get('lazy'):
             try: self.load_host(x)
             except Exception as e: x['nossh'] = str(e); x.pop('lazy', None)
@@ -351,7 +362,7 @@ class Fabric:
         try: d = json.load(open(self.cache))
         except (OSError, ValueError): return
         if d['tree'].get('manager') != self.c['manager'] or not d.get('raw'): return
-        self.tree_, self.via, self.lazy, self.vc = d['tree'], d['via'], d['lazy'], d['tree'].get('vc') or {}; self.vcinv = {i: v for i, v in self.vc.items() if v.get('hosts') and i in self.vcs}; idx = {}
+        self.tree_, self.via, self.lazy, self.vc = d['tree'], d['via'], d['lazy'], d['tree'].get('vc') or {}; self.pfx(); self.vcinv = {i: v for i, v in self.vc.items() if v.get('hosts') and i in self.vcs}; idx = {}
         def walk(x):
             idx[x['id']] = x
             for y in x.get('children', []): walk(y)
@@ -397,7 +408,7 @@ class Fabric:
         return {'t': time.time(), 'scope': scope, 'sec': round(time.time() - t0, 1), 'cnt': cnt, 'over': ff.say(over), 'add': [new[i] for i in new if i not in old][:200] if old else [], 'del': [old[i] for i in old if i not in new][:200], 'nadd': sum(i not in old for i in new) if old else 0, 'ndel': sum(i not in new for i in old), 'api': STAT['api'] - c0['api'], 'ssh': STAT['ssh'] - c0['ssh'], 'vc': STAT['vc'] - c0['vc'], 'err': [v['name'] + ': ' + v['error'] for v in self.vc.values() if v.get('error')] + [x['name'] + ': ' + x['error'] for x in self.tree_['edges'] + self.tree_['hosts'] if x.get('error')]}
 
     def index(self):
-        idx = {}
+        idx = {}; self.pfx()
         def walk(x):
             idx[x['id']] = x
             for y in x.get('children', []): walk(y)
