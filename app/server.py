@@ -662,6 +662,9 @@ async def cap_zip(r):
 
 @need('admin')
 async def conf_get(r):
+    if FAB and not S.get('cms'):      # vCenter와 NSX 연결을 아직 확인한 적이 없으면 지금 확인한다(동기화 전에도 통합 화면이 맞게 보이도록)
+        try: await off(FAB.map_vcs)
+        except Exception: pass
     c = S.get('target') or {}; return J(dict({k: ('' if k in SECRET else c.get(k, '')) for k in KEYS}, same_edge=c.get('same_edge', True), saved=[k for k in SECRET if c.get(k)], vcenters=[{k: v.get(k) for k in ('id', 'addr', 'user', 'verify', 'name', 'desc', 'off', 'fp')} for v in c.get('vcenters') or []], nsxs=[{k: v.get(k) for k in ('id', 'manager', 'nsx_user', 'verify', 'name', 'desc', 'off', 'fp')} for v in c.get('nsxs') or []], vcmap=S.get('vcmap') or {}, cms=S.get('cms') or {}, nsx_max=ff.L['nsx']))
 
 
