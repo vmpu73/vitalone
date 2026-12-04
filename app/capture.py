@@ -203,10 +203,11 @@ class Captures:
     def compare(self, cid):
         """같은 패킷을 지점별로 맞춘다. 지점마다 시작 · 종료가 조금씩 달라 두 지점이 함께 잡던 시간 안의 패킷만 누락으로 센다."""
         # TSO · LRO 때문에 같은 데이터가 지점마다 다른 크기로 잘리므로 TCP 데이터는 순번 범위(바이트)로, 나머지는 패킷으로 맞춘다.
-        # 순수 ACK는 LRO가 합칠 수 있어 누락 판정에서 뺀다.
+        # 순수 ACK는 LRO가 합칠 수 있어 누락 판정에서 뺀다. 재전송(같은 SYN 3번 등)은 몇 번째인지까지 키에 넣어 한 번씩 센다.
         d = self.get(cid); P = d['points']; N = len(P); lim, cut, T, R = 60000, False, [{} for _ in P], [{} for _ in P]; win, cnt = [None] * N, [{} for _ in P]
         for n in range(N):
-            for i, q in enumerate(analyzer.pcap_packets(self.path(cid, n))):
+            occ = {}
+            for i, q in enumerate(analyzer.pcap_packets(self.path(cid, n), inner=True)):       # vmnic의 Geneve는 안쪽 프레임으로 맞춘다
                 if i >= lim: cut = True; break
                 win[n] = (win[n][0] if win[n] else q['t'], q['t'])
                 if not q.get('src'): continue
@@ -216,15 +217,15 @@ class Captures:
                     elif set(q.get('flags', '')) & set('SFR'): k = ('C', q['seq'], q['flags'])
                     else: continue
                 else: k = ('P', q.get('ipid'), q.get('plen'))
-                T[n].setdefault((f5, k), q['t'])
+                o = occ[f5, k] = occ.get((f5, k), -1) + 1; T[n][f5, k, o] = q['t']
             for f5, v in R[n].items():
                 v.sort(); m = []
                 for x in v:
                     if m and x[0] <= m[-1][1]: m[-1][1] = max(m[-1][1], x[1])
                     else: m.append(list(x))
                 R[n][f5] = m
-        def has(b, f5, k):
-            if (f5, k) in T[b]: return True
+        def has(b, f5, k, o):
+            if (f5, k, o) in T[b]: return True
             return k[0] == 'D' and any(x[0] <= k[1] and k[2] <= x[1] for x in R[b].get(f5, ()))
         off = {}
         for a in range(N):
@@ -234,33 +235,47 @@ class Captures:
                 off[a, b] = 0.0 if P[a].get('dev') and P[a].get('dev') == P[b].get('dev') else z[len(z) // 2] if len(z) >= 3 else None
         F = {}
         for n in range(N):
-            for f5, c in cnt[n].items(): F.setdefault(f5, {'n': [0] * N, 'miss': [0] * N, 'keys': set()})['n'][n] = c
-            for f5, k in T[n]: F[f5]['keys'].add(k)
+            for f5, c in cnt[n].items(): F.setdefault(f5, {'n': [0] * N, 'miss': [0] * N, 'gone': [0] * N, 'keys': set()})['n'][n] = c
+            for f5, k, o in T[n]: F[f5]['keys'].add((k, o))
         for f5, f in F.items():
             for b in range(N):
                 pair = [a for a in range(N) if a != b and P[a].get('base') and P[a].get('base') == P[b].get('base') and f['n'][a]]      # 같은 vNIC의 DFW 전 · 후
-                if not f['n'][b] and not pair or not win[b]: continue
-                lost = []
-                for k in f['keys']:
-                    if has(b, f5, k): continue
-                    for a in (pair if not f['n'][b] else range(N)):
-                        if a == b or (f5, k) not in T[a] or off.get((a, b)) is None: continue
-                        t = T[a][f5, k] + off[a, b]
-                        if win[b][0] + .3 < t < win[b][1] - .3: lost.append(k); break
+                wb, m = win[b], .3
+                if not wb: wb, m = next((win[a] for a in pair if win[a]), None), 0      # DFW 후 단계가 0건이면 같은 vNIC 전 단계의 시간을 그대로 쓴다
+                if not wb: continue
+                absent = not f['n'][b]; lost = []
+                for k, o in f['keys']:
+                    if has(b, f5, k, o): continue
+                    for a in (pair or range(N)) if absent else range(N):
+                        if a == b or (f5, k, o) not in T[a]: continue
+                        dt = off.get((a, b))
+                        if dt is None:
+                            if not absent: continue
+                            dt = 0.0                                   # 이 지점에 흐름이 아예 없으면 장비 시계(NTP)를 그대로 믿는다
+                        if wb[0] + m <= T[a][f5, k, o] + dt <= wb[1] - m: lost.append(k); break
+                if absent and not pair: f['gone'][b] = len(lost); continue      # 경로 밖일 수도 있어 누락과 따로 센다
                 # 큰 조각 하나와 작은 조각 여러 개가 같은 바이트를 가리킬 수 있어 겹치는 것은 한 번만 센다
                 e = -1
                 for k in sorted((k for k in lost if k[0] == 'D'), key=lambda k: k[1:]):
                     if k[1] >= e: f['miss'][b] += 1
                     e = max(e, k[2])
                 f['miss'][b] += sum(1 for k in lost if k[0] != 'D')
-        rows = sorted(({'src': '%s:%s' % (k[0], k[1] or ''), 'dst': '%s:%s' % (k[2], k[3] or ''), 'proto': k[4], 'n': f['n'], 'miss': f['miss'], 'uniq': max(f['n'])} for k, f in F.items()), key=lambda r: (-sum(r['miss']), -r['uniq']))
+        rows = sorted(({'src': '%s:%s' % (k[0], k[1] or ''), 'dst': '%s:%s' % (k[2], k[3] or ''), 'proto': k[4], 'n': f['n'], 'miss': f['miss'], 'gone': f['gone'], 'uniq': max(f['n'])} for k, f in F.items()), key=lambda r: (-sum(r['miss']) - sum(r['gone']), -r['uniq']))
         pk = [sum(cnt[n].values()) for n in range(N)]; shared = sum(1 for f in F.values() if sum(1 for c in f['n'] if c) >= 2)
-        miss = [sum(f['miss'][n] for f in F.values()) for n in range(N)]; empty = [P[n]['name'] for n in range(N) if not pk[n]]
+        miss = [sum(f['miss'][n] for f in F.values()) for n in range(N)]; gone = [sum(1 for f in F.values() if f['gone'][n]) for n in range(N)]
+        dfw = [n for n in range(N) if P[n].get('stage') == 'post' and miss[n]]       # 같은 vNIC의 DFW 전에는 있고 후에는 없다 = DFW가 막았다
+        empty = [P[n]['name'] for n in range(N) if not pk[n] and n not in dfw]
+        note = ['Not seen at %s: blocked, or that point is not on its path (%d flows)' % (P[n]['name'], gone[n]) for n in range(N) if gone[n]]
+        note += ['Dropped by DFW: seen at %s but not at %s (%d packets)' % (', '.join(P[a]['name'] for a in range(N) if a != n and P[a].get('base') == P[n].get('base')), P[n]['name'], miss[n]) for n in dfw]
+        drop = [n for n in range(N) if P[n].get('dropped')]
+        note += ['%s: the capture itself dropped %d packets, so loss at this point is not reliable' % (P[n]['name'], P[n]['dropped']) for n in drop]
         if empty: verdict, why = 'cannot', 'No packets were captured at %s, so loss between points cannot be judged. Check the filter of that point and whether the traffic passes it' % ', '.join(empty)
-        elif not shared: verdict, why = 'cannot', 'The points captured different traffic (no flow was seen at two or more points), so loss cannot be judged. Use the same filter at every point'
+        elif not shared and not dfw: verdict, why = 'cannot', 'The points captured different traffic (no flow was seen at two or more points), so loss cannot be judged. Use the same filter at every point'
         elif any(miss): verdict, why = 'loss', ''
+        elif any(gone): verdict, why = 'partial', ''
         else: verdict, why = 'ok', 'Every packet seen at one point was also seen at the others while both were capturing (%d shared flows)' % shared
-        return {'points': [p['name'] for p in P], 'rows': rows[:300], 'total': len(rows), 'cut': cut, 'miss': miss, 'pk': pk, 'shared': shared, 'verdict': verdict, 'why': why}
+        why = '. '.join(filter(None, [why] + note))
+        return {'points': [p['name'] for p in P], 'rows': rows[:300], 'total': len(rows), 'cut': cut, 'miss': miss, 'gone': gone, 'unreliable': drop, 'pk': pk, 'shared': shared, 'verdict': verdict, 'why': why}
 
     def packets(self, cid, n, limit=400):
         out, t0 = [], None

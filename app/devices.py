@@ -489,8 +489,9 @@ class Fabric:
         p = self.vcs[x['vc']].perf('VirtualMachine' if x['kind'] == 'vm' else 'HostSystem', [x['mo']], VMC).get(x['mo'])
         if not p or not any(k != '_t' and v for k, v in p.items()): raise RuntimeError('vCenter has no real-time values (the VM is off or was just powered on)')
         g = lambda k: (p.get(k) or [0])[-1]; n = x.get('vcpu') or x.get('cores') or 1
-        r = {'CPU used %': g('cpu.usage.average') / 100, 'Memory used %': g('mem.usage.average') / 100, 'Rx Mbps': g('net.received.average') * 8 / 1000, 'Tx Mbps': g('net.transmitted.average') * 8 / 1000, 'Rx dropped packets': g('net.droppedRx.summation') / 20, 'Tx dropped packets': g('net.droppedTx.summation') / 20, 'Disk latency ms': g('disk.maxTotalLatency.latest')}
+        r = {'CPU used %': g('cpu.usage.average') / 100, 'Memory used %': g('mem.usage.average') / 100, 'Rx Mbps': g('net.received.average') * 8 / 1000, 'Tx Mbps': g('net.transmitted.average') * 8 / 1000, 'Rx dropped pps': g('net.droppedRx.summation') / 20, 'Tx dropped pps': g('net.droppedTx.summation') / 20, 'Disk latency ms': g('disk.maxTotalLatency.latest')}
         if x['kind'] == 'vm': r['CPU Ready/vCPU %'] = g('cpu.ready.summation') / 200 / n
+        r['_vt'] = str((p.get('_t') or [''])[-1])      # vCenter가 20초 단위로 만든 값의 시각. 같은 값을 새 값처럼 다시 쓰지 않도록 호출한 쪽이 비교한다
         return r
 
     def edgeload(self, ids):
@@ -555,6 +556,12 @@ class Fabric:
         b['children'].sort(key=lambda z: z['name']); b['children'] += sorted(vms.values(), key=lambda z: z['name'])
         return b
 
+    def dpcores(self, ip):
+        """마지막으로 읽은 Datapath 코어 사용률 {코어: %}과 읽은 시각. sample이 10초에 한 번만 새로 읽으므로 점검은 이 값을 쓴다"""
+        pc = self.perf.get(ip)
+        if not pc: return {}, None
+        return {str(q['core']): num(q['usage']) for q in next((w['CpuStats'] for w in js(pc[1]) if 'CpuStats' in w), []) if re.match(r'\d', str(q.get('usage')))}, pc[0]
+
     # ── 실시간 값: 누적 카운터는 그대로 돌려주고 초당 값은 호출한 쪽에서 계산
     def sample(self, x):
         k, g, c = x['kind'], {}, {}       # g=현재값, c=누적값
@@ -564,7 +571,7 @@ class Fabric:
             g['CPU load (1 min)/core %'] = round(100 * s['load_average'][0] / s['cpu_cores'], 1) if s.get('cpu_cores') else 0
             g['Memory used %'] = round(100 * s['mem_used'] / s['mem_total'], 1) if s.get('mem_total') else 0
             for f in s.get('file_systems', []):
-                if f.get('total') and f.get('mount', '').startswith('/') and f['total'] > 1 << 20: g['Disk %s %%' % f['mount']] = round(100 * f['used'] / f['total'], 1)
+                if f.get('total') and f.get('mount', '').startswith('/') and f['total'] > 1 << 20 and f.get('type') not in ('tmpfs', 'devtmpfs') and not f['mount'].startswith(('/run', '/dev')): g['Disk %s %%' % f['mount']] = round(100 * f['used'] / f['total'], 1)
         elif k == 'edge':
             # cpu stats와 NSX API의 코어 값은 약 1분 늦게 바뀌므로 쓰지 않는다(실측). Datapath는 perfstats, 나머지는 /proc/stat 차이
             pc = self.perf.get(x['ip'], (0, '')); live = lambda c: self.cli2(x['ip'], c)
@@ -662,9 +669,9 @@ class Fabric:
         if x['kind'] == 'vnic' and x.get('filter'):
             out = []
             for l in self.ssh('host', x['host']).run('vsipioctl getflows -f %s' % x['filter'], timeout=60).splitlines():
-                m = re.match(r'\S+ (Active|Inactive) (\S+) \S+ (IN|OUT) .*?\([^)]*\) (\S+) -> (\S+) (\d+)\s*(\S+:\S+)?', l)
+                m = re.match(r'\S+ (Active|Inactive) (\S+) \S+ (IN|OUT) (\d+)\*?\s+\d+ \d+ (?:\([^)]*\) )?(\S+) -> (\S+)(?: \d+)?\s*(\S+:\S+)?', l)      # 방향 다음 숫자가 룰 ID다(목적지 뒤 숫자 아님). ICMP · IPv6 줄은 상태 괄호가 없다
                 if m:
                     cl = lambda s: re.sub(r':[^()]*\((\d+)\)', r':\1', s); rt = re.search(r'rtt (\d+) retrans (\S+)', l)
-                    out.append({'proto': m.group(2), 'dir': m.group(3).lower(), 'src': cl(m.group(4)), 'dst': cl(m.group(5)), 'rule': m.group(6) if m.group(6) != '0' else '', 'state': m.group(7) or '', 'nat': '', 'rtt': rt.group(1) if rt else '', 'retrans': rt.group(2) if rt else '', 'raw': l})
+                    out.append({'proto': m.group(2), 'dir': m.group(3).lower(), 'src': cl(m.group(5)), 'dst': cl(m.group(6)), 'rule': m.group(4) if m.group(4) != '0' else '', 'state': m.group(7) or '', 'nat': '', 'rtt': rt.group(1) if rt else '', 'retrans': rt.group(2) if rt else '', 'raw': l})
             return out
         raise RuntimeError('Sessions are available on Edge interfaces (GFW) and VM vNICs (DFW)')

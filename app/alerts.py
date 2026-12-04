@@ -66,8 +66,8 @@ class Alerts:
                 z['since'], z['on'] = None, False
 
     def _event(self, r, t, v, state):
-        cur = self.s.q('insert into aevent(t,rule,obj,name,metric,op,val,value,state,sent) values(?,?,?,?,?,?,?,?,?,?)', t, r['id'], r['obj'], r['name'], r['metric'], r['op'], r['val'], v, state, 'Sending')
-        eid = self.s.q('select max(id) i from aevent')[0]['i']
+        self.s.q('insert into aevent(t,rule,obj,name,metric,op,val,value,state,sent) values(?,?,?,?,?,?,?,?,?,?)', t, r['id'], r['obj'], r['name'], r['metric'], r['op'], r['val'], v, state, 'Sending')
+        eid = self.s.q('select max(id) i from aevent where t=? and rule=? and obj=? and state=?', t, r['id'], r['obj'], state)[0]['i']      # 같은 순간 다른 알림이 들어와도 자기 행을 찾는다
         threading.Thread(target=self._send_bg, args=(eid, dict(r), t, v, state), daemon=True).start()
 
     def _send_bg(self, eid, r, t, v, state):

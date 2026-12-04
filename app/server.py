@@ -290,7 +290,9 @@ async def met_export(r):
             how = 'Every %d s. Each cell holds the latest value read at or before that time, kept for up to 1.5 x that column\'s own interval. Blank means no value in that window (reading stopped or the device did not answer)' % st
         if fm == 'csv': return csv_text(head, R)
         smp = [[c, round(iv[c], 1) if iv[c] else '', len(ser[c]), ('Read less often than the rows, so the same value repeats until the next read' if not raw and st and iv[c] > st * 1.2 else '')] for c in cols]
-        return xlsx.book([('Data', head, R), ('Summary', SUMH, summary_rows(head, R)), ('Sampling', ['Column', 'Read every (s)', 'Values read', 'Note'], smp + [['', '', '', ''], ['Rows', how, '', '']])])
+        # 요약은 격자에 채운 행이 아니라 실제로 읽은 값으로 계산한다(채운 칸은 같은 값이 반복돼 표본 수와 평균이 틀어진다)
+        sr = [[h, len(L), min(v for _, v in L), round(sum(v for _, v in L) / len(L), 3), max(L, key=lambda z: z[1])[1], fstamp(max(L, key=lambda z: z[1])[0])] for h, L in ((c, [z for z in ser[c] if isinstance(z[1], (int, float)) and not isinstance(z[1], bool)]) for c in cols) if L]
+        return xlsx.book([('Data', head, R), ('Summary', SUMH, sr), ('Sampling', ['Column', 'Read every (s)', 'Values read', 'Note'], smp + [['', '', '', ''], ['Rows', how, '', '']])])
     nm = fname('VitalOne', '-'.join(sorted({x.get('name', '') for x in S_}))[:60], time.strftime('%Y-%m-%d_%H%M', time.localtime(a)))
     S.audit(r['u']['name'], 'metrics.export', n=len(S_), f=fm); return dl(await off(go), nm, fm)
 
@@ -458,9 +460,9 @@ async def health_cancel(r):
 async def health(r):
     async with r.app['hlock']:
         # 대상을 고르지 않은 점검은 없다. 전체를 읽는 경로를 두지 않는다
-        f = await ready(); c = set(z for z in (r.query.get('c') or '').split(',') if z); ids = set(z for z in (r.query.get('ids') or '').split(',') if z) & set(f.idx); ids = {i for i in ids if f.idx[i]['kind'] in ('edge', 'host')}
+        f = await ready(); c = set(z for z in (r.query.get('c') or '').split(',') if z); ids = set(z for z in (r.query.get('ids') or '').split(',') if z) & set(f.idx); ids = {i for i in ids if f.idx[i]['kind'] in ('edge', 'host', 'mgr')}
         if not c: raise ValueError('Select what to check')
-        if not ids and not c & {'n.mgr', 'n.alarm', 'n.vc'}: raise ValueError('Select the devices to check')
+        if not any(f.idx[i]['kind'] != 'mgr' for i in ids) and not c & {'n.mgr', 'n.alarm', 'n.vc'}: raise ValueError('Select the devices to check')
         if sum(f.idx[i]['kind'] == 'edge' for i in ids) > 20 or sum(f.idx[i]['kind'] == 'host' for i in ids) > 40: raise ValueError('Select up to 20 Edges and 40 hosts per run')
         d = await off(f.health, diag, ids, c); n = lambda s: sum(z['sev'] == s for z in d['find']); LASTR[(r['u']['name'], 'health')] = ('Health check: critical %d, warning %d' % (n('bad'), n('warn')), d); keep('health', d); return J(d)
 
@@ -542,14 +544,19 @@ def tick(t, iv):
     return round(t / iv) * iv if iv >= 1 else t
 
 
+class Same(Exception): pass
+
+
 async def poller(i):
-    prev, last = None, 0
+    prev, last, pvt = None, 0, None
     while LIVE.get(i):
         t0 = time.time(); ivn = min(IVS.get(i, {}).values() or [5])
         try:
             f = fab(); x = f.idx.get(i)
             if not x: raise ValueError('Object not found')
-            g, c = await off(f.sample, x); tm = time.time(); t = tick(t0, ivn)
+            g, c = await off(f.sample, x); tm = time.time(); vt = g.pop('_vt', None)
+            if vt and vt == pvt: raise Same()      # vCenter 값이 아직 새로 만들어지지 않았다(20초 단위): 같은 값을 다시 기록하지 않는다
+            pvt = vt; t = tick(tm, ivn)      # 기록 시각은 값을 읽어 온 때를 기준으로 격자에 맞춘다
             if t <= last: t = last + ivn if tm >= last + ivn * .5 else tm      # 같은 격자 칸에 두 번 찍히지 않게
             last = t; out = dict(g); dt = tm - prev[0] if prev else 0       # 초당 값은 실제로 읽은 시각 차이로 계산
             if dt > 0:
@@ -567,9 +574,10 @@ async def poller(i):
                     elif k.startswith('d:') and (d > 0 or not k.startswith('d:rx_') and not k.startswith('d:tx_')): out['drop %s/s' % k[2:]] = d
             if out: await off(REC.put, 'live', i, label(x), WHO.get(i, ''), {k: round(v, 3) for k, v in out.items()}, t); ALR.feed(i, t, out)
             prev = (tm, c); msg = {'t': t, 'v': {k: round(v, 3) for k, v in out.items()}, 'cost': round(tm - t0, 2)}
+        except Same: msg = None
         except Exception as e:
             msg = {'t': time.time(), 'error': str(e) or type(e).__name__, 'cost': round(time.time() - t0, 2)}
-        for w in list(LIVE.get(i, ())):
+        for w in list(LIVE.get(i, ()) if msg else ()):
             try: await asyncio.wait_for(w.send_json(msg), 3)
             except Exception: LIVE.get(i, set()).discard(w)
         await asyncio.sleep(.2); e = WAKE.setdefault(i, asyncio.Event())
@@ -1042,22 +1050,25 @@ async def changes(r):
         if v.cut: err.append('vCenter %s: more than 100,000 events in this range; only the oldest 100,000 are shown. Choose a shorter range' % (v.c.get('name') or v.c['addr']))
         for e in E:
             x = e['k'].lower(); sev = 'bad' if 'problem' in x or 'error' in e['s'] or 'lost' in x or 'disconnected' in x or 'fail' in x else 'warn' if 'alarm' in x or 'warning' in e['s'] else 'info'
+            if 'alarm' in x: sev = 'ok' if re.search(r'\bto (green|gray)\b', e['m'], re.I) else 'bad' if re.search(r'\bto red\b', e['m'], re.I) else 'warn'      # 알람 상태 변경은 바뀐 뒤 색으로 판정한다(Gray → Green은 정상 복귀)
             if not own and re.search(r'ssh|shell|logged (in|out)|login|logout', e['m'], re.I) and any(ip in e['m'] for ip in me_): hid[0] += 1; continue      # VitalOne 이 장비에 로그인한 기록
-            out.append({'t': calendar.timegm(time.strptime(e['t'], '%Y-%m-%dT%H:%M:%S')), 'src': 'vCenter', 'sev': sev, 'kind': 'Alarm' if 'alarm' in x else 'Event' if x.startswith(('esx.', 'com.')) or 'eventex' in x else 'Change', 'obj': e['o'], 'raw': 1, 'msg': e['m'], 'who': e['u']})
+            out.append({'t': calendar.timegm(time.strptime(e['t'], '%Y-%m-%dT%H:%M:%S')), 'src': 'vCenter', 'sev': sev, 'kind': 'Alarm' if 'alarm' in x else 'Change' if re.search(r'(reconfigured|created|removed|renamed|added|deleted|migrated|relocated|config)', x) else 'Event', 'obj': e['o'], 'raw': 1, 'msg': e['m'], 'who': e['u']})
     many = len(f.fabs) > 1; src = lambda g: 'NSX ' + f.name(g) if many else 'NSX'
     def nsx(g):
-        for x in g.nsx.get('/policy/api/v1/search/query', params={'query': '_last_modified_time:[%d TO *]' % (a * 1000), 'page_size': 500, 'sort_by': '_last_modified_time', 'sort_ascending': 'false'}).get('results', []):
+        J_ = g.nsx.get('/policy/api/v1/search/query', params={'query': '_last_modified_time:[%d TO *]' % (a * 1000), 'page_size': 1000, 'sort_by': '_last_modified_time', 'sort_ascending': 'false'})
+        if J_.get('cursor') and (J_.get('result_count') or 0) > 1000: err.append('%s: %d changes in this range; only the latest 1,000 are shown. Choose a shorter range' % (src(g), J_['result_count']))
+        for x in J_.get('results', []):
             k = x.get('resource_type', '')
             if 'Alarm' in k or x.get('_last_modified_user') in ('system', 'nsx_policy') and k in ('VirtualMachine', 'DiscoveredNode', 'VirtualNetworkInterface'): continue
             ad = abs(x.get('_last_modified_time', 0) - x.get('_create_time', 0)) < 2000
             out.append({'t': x['_last_modified_time'] / 1000, 'src': src(g), 'sev': 'info', 'kind': 'Change', 'obj': x.get('display_name', ''), 'msg': '%s %s' % (k, 'Created' if ad else 'Change'), 'who': x.get('_last_modified_user', '')})
     def al(g):
         seen = set(); L = []
-        for x in g.nsx.all('/api/v1/alarms?after=%d' % (a * 1000)) + g.nsx.all('/api/v1/alarms?status=OPEN'):   # 기간 안에 보고된 것 + 기간 전부터 열려 있는 것
+        for x in g.nsx.all('/api/v1/alarms?after=%d' % (a * 1000)) + g.nsx.all('/api/v1/alarms?status=OPEN') + g.nsx.all('/api/v1/alarms?status=ACKNOWLEDGED'):   # 기간 안에 보고된 것 + 기간 전부터 열려 있는 것
             k = x.get('id') or id(x)
             if k not in seen: seen.add(k); L.append(x)
         for x in L:
-            t0_ = (x.get('last_reported_time') or x.get('_last_modified_time') or 0) / 1000
+            t0_ = ((x.get('resolved_time') if x.get('status') == 'RESOLVED' else 0) or x.get('last_reported_time') or x.get('_last_modified_time') or 0) / 1000      # 해결된 알람은 해결된 시각에 놓는다
             pre = ''
             if t0_ < a: pre = 'Still open, first reported %s UTC.' % time.strftime('%Y-%m-%d %H:%M', time.gmtime(t0_)); t0_ = a
             out.append({'t': t0_, 'src': src(g), 'sev': 'ok' if x.get('status') == 'RESOLVED' else 'bad' if x.get('severity') in ('CRITICAL', 'HIGH') else 'warn', 'kind': 'Alarm', 'obj': inspect_._nn(g, x.get('node_display_name') or x.get('entity_id', '')), 'pre': pre, 'raw': 1, 'msg': '%s — %s%s' % (x.get('event_type_display_name') or x.get('event_type'), inspect_._un(f, x.get('summary') or x.get('description', '')), ' (resolved)' if x.get('status') == 'RESOLVED' else ''), 'who': ''})

@@ -1,5 +1,22 @@
 # 변경 이력
 
+## 1.6.1 (2026-12-04)
+품질 점검(화면 값과 장비 원래 값 대조, 작성 의도를 모르는 검토자 4명의 전수 점검)에서 찾은 수치 · 판정 · 해석 오류 수정.
+
+- Health Check › NSX Manager: CPU 사용률처럼 표시하던 Load average를 vCPU당 Load average(5분)로 바꾸고 기준을 200%로 변경. 값 옆에 Load와 vCPU 수 표시. 메모리 · 디스크 기준을 NSX 자체 알람 정의와 같게 변경(메모리 90 · 95%, 디스크 80 · 90%), tmpfs 제외. Manager 노드 크기 불일치 점검 추가. 노드 하나만 끌어 놓으면 그 노드만 점검
+- Health Check › Edge: DPDK 코어가 실시간 읽기와 겹치면 Not checked가 되던 문제, NUMA를 읽지 못해도 Pass로 표시하던 문제, Standby Edge의 BGP · LB 줄이 말없이 빠지던 문제 수정. NSX 스위치에 연결된 물리 포트의 링크 점검 추가. 관리자가 끈 가상 서버를 장애로 표시하지 않음
+- Health Check › 호스트: 업링크가 아닌 NIC의 링크 Down을 Critical로 표시하던 문제 수정. SSH가 없는 호스트에서 요청한 점검이 말없이 빠지던 문제 수정
+- Health Check › vCenter: 인벤토리 동기화 때 읽은 값에 동기화 시각 표시, 30분이 지났으면 Not checked
+- Health Check 결과 메시지에 대상 이름(서비스 그룹, 데이터스토어, 알람 종류) 표시. 확인(Acknowledged)만 한 알람도 열린 알람에 포함
+- State Compare: Not compared에 이유 표시, 사라졌거나 읽지 못한 항목은 Warning. 이름이 After: After:로 겹치던 문제 수정(원래 이름 · after 시각). 결과 시각을 브라우저 시간대로 표시. HA가 바뀌었다 돌아온 것, 2시간 미만 가동 중 재시작한 BGP 세션 감지. Controller 재분배는 Info, 연결이 하나도 없을 때만 Critical. VDS Uplinks 순서 차이 무시. 호스트 기본 경로 삭제는 Critical, TEP(vxlan) 경로도 비교
+- 실시간 값: vCenter 값(20초 단위)을 같은 값으로 반복 기록하지 않음. 기록 시각을 값을 읽은 시점 기준으로 변경. 기록 값 Excel의 Summary를 실제로 읽은 값으로 계산
+- Timed Collection: 같은 시간 칸에 두 값이 겹쳐 한 줄이 비던 문제, 개체 이름에 full · error · miss가 들어 있으면 드롭으로 잘못 분류하던 문제, IPv6 · 지원하지 않는 프로토콜 드롭을 경고로 표시하던 문제, half-open 1건을 스캔으로 판정하던 문제 수정. 지표별 기준(Ready 5 · 10%, DPDK 70 · 90% 등). 알림 규칙 이름을 실시간 값과 통일
+- Path Diagnosis: VIP에 없는 포트를 물으면 NSX에 없는 주소로 판정하던 문제, 안에서 밖으로 가는 경로의 T0 · T1 순서가 뒤바뀌던 문제 수정. 포트 범위 지원. GFW 세션을 프로토콜과 포트까지 맞춰 셈
+- DFW 세션: 룰 ID를 다른 숫자로 읽던 문제와 ICMP · IPv6 세션이 빠지던 문제 수정. NSX를 여러 대 등록했을 때 룰 이름 캐시가 섞이던 문제 수정
+- Packet Capture 비교: 한 흐름이 통째로 막혀도 손실 없음으로 표시하던 문제, DFW가 모두 막을 때 필터를 확인하라고 안내하던 문제, 재전송 SYN을 1개로 세던 문제 수정. vmnic의 Geneve 안쪽 패킷도 비교. 캡처 자체 손실이 있는 지점 표시
+- Changes & Alarms: vCenter 알람이 Green · Gray로 돌아온 것을 Warning으로 표시하던 문제, 해결된 NSX 알람을 처음 보고된 시각에 놓던 문제 수정. 이벤트 종류 분류 개선. NSX 변경이 1,000건을 넘으면 안내
+- 그 밖: Edge NUMA에서 Service 코어를 DPDK 코어로 세던 문제, VM Co-stop · Swap wait · Limit을 vCPU 합계로 판정하던 문제(vCPU당으로 변경), Edge 경로 종류(t0s, t1s 등) 표시, Edge 미사용 포트를 Down 대신 Not in use로, VM 네트워크에 포트그룹 ID 대신 이름, 동시에 생긴 알림 기록이 섞일 수 있던 문제 수정
+
 ## 1.6.0 (2026-12-04)
 - Device Commands(Diagnose): Edge root(edge-appctl의 dpd, nsxa, rcpm)와 ESX root(sched-stats, memstats, vsish, net-stats, vsipioctl, localcli, nsxdp-cli, vmkping) 조회 명령 69개를 증상별로 묶어 설명과 함께 제공. NIC, VM별 DFW 필터, TEP, 상대 TEP, 포트 번호를 장비에서 읽어 채움. JSON 출력은 표로 표시. 직접 입력한 명령은 허용한 프로그램의 읽기 동작만 실행(clear, reset, set, start, stop, 셸 기호 차단). 명령 이름과 출력은 NSX 4.2.3 Edge VM, ESX 8.0.3에서 실측
 - Terminal(Diagnose): NSX Manager(노드별), Edge(admin, root), ESX(root) SSH 터미널을 브라우저에서 사용. 기본 꺼짐, Settings에서 켜면 관리자만 사용. 입력한 줄은 감사 로그, 세션 전체는 파일로 보관(감사 로그 보관 기간 동안), 입력이 없으면 설정한 시간(기본 15분) 뒤, 최대 4시간 뒤 종료. Running Tasks에서 확인하고 중지

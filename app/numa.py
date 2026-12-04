@@ -148,7 +148,8 @@ def host(f, x):
 def edge_view(dp, ports, sysfs):
     """dp: get dataplane, ports: [(이름, get physical-port json)], sysfs: root로 읽은 노드 정보(없으면 '')"""
     d = dict((a.strip(), b.strip()) for a, b in (l.split(':', 1) for l in dp.splitlines() if ':' in l)); bm = d.get('Is_bare_metal_edge', '').lower() == 'true'
-    cores = [int(z) for z in re.findall(r'\d+', d.get('Corelist', ''))]; node, info = {}, {}
+    rng = lambda t: [n for a, b in re.findall(r'(\d+)(?:-(\d+))?', t or '') for n in range(int(a), int(b or a) + 1)]      # 0-3,5 → 0,1,2,3,5
+    sv = set(rng(d.get('Service_corelist'))); cores = [z for z in rng(d.get('Corelist')) if z not in sv]; node, info = {}, {}      # Service 코어는 DPDK 코어가 아니다
     for m in re.finditer(r'^@node(\d+)\n(.*?)(?=^@node|\Z)', sysfs, re.M | re.S):
         k = int(m.group(1)); b = m.group(2); l = b.split('\n', 1)[0]
         for r in l.split(','):

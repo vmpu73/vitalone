@@ -8,13 +8,57 @@ LOGF = {'edge': ('edgeroot', '/var/log/syslog'), 'host': ('host', '/var/log/vmke
 UNIT = [(r'slowpath pps$', 'slowpath', 'pps'), (r'%$', 'Utilization', '%'), (r'Mbps$', 'Throughput', 'Mbps'), (r'ms$', 'Latency', 'ms'), (r'(?i)drop|shortage|full|error', 'Drops', 'packets/s'), (r'pps$', 'Packets', 'pps'), (r'(CPS|RPS)$', 'New connections · Requests', '/s'), (r'half-open', 'GFW half-open', ''), (r'GFW connections', 'GFW connections', ''), (r'sessions', 'Current sessions', '')]
 
 
+NSUF = ('Current sessions', 'CPS', 'RPS', 'Rx pps', 'Tx pps', 'Rx Mbps', 'Tx Mbps', 'Drop pps')      # devices.sample: '<VS · 포트 이름> <메트릭>'
+BENIGN = r'(?i)ipv6|dst_unsupported|proto_unsupported'      # IPv4 전용 업링크의 IPv6 ND · RA 등: 설계상 버리는 패킷
+
+
+def metric(k):
+    """열(메트릭) 이름에서 개체 이름(LB VS · 포트 · 라우터 · 마운트)을 떼고 메트릭 부분만. 이름에 든 'full' · 'miss' · 'error'가 규칙에 걸리지 않게 한다"""
+    m = re.match(r'^(GFW (?:connections|half-open)) ', k)
+    if m: return m.group(1)
+    if re.match(r'^Disk .* %$', k): return 'Disk %'
+    return next((s for s in NSUF if k.endswith(' ' + s)), k)
+
+
+def pct_lim(c):
+    """사용률(%) 메트릭별 (경고, 위험) 기준"""
+    if 'Ready' in c: return 5, 10
+    if c.startswith('DPDK core'): return 70, 90
+    if c.startswith('Memory used'): return 90, 95
+    if re.match(r'(?i)^Disk', c): return 80, 90
+    return 90, 95
+
+
 def mgroup(k):
-    """메트릭 이름 → 화면의 묶음 이름(app.js group 과 같은 규칙). '@묶음'으로 고른 것을 풀 때 쓴다"""
-    t, u = 'Other', ''
+    """메트릭 이름 → 화면의 묶음 이름(app.js group 과 같은 규칙). '@묶음'으로 고른 것을 풀 때 쓴다. 규칙은 개체 이름을 뗀 메트릭 부분에만 건다"""
+    t, u, m = 'Other', '', metric(k)
     for rx, tt, uu in UNIT:
-        if re.search(rx, k): t, u = tt, uu; break
+        if re.search(rx, m): t, u = tt, uu; break
     if u == '%': t = 'Service core' if 'Service core' in k else 'DPDK core' if re.match(r'^DPDK core', k) else 'Disk' if re.match(r'(?i)^Disk', k) else 'CPU · Memory'
     return t
+
+
+def findings(per, nm, iso):
+    """'Findings' 표의 값 부분: 개체별 시계열 {x: {'cols', 'rows': {t: {열: 값}}}} → [심각도, 개체, 항목, 내용, 시각]. 규칙은 개체 이름을 뗀 메트릭 부분에만 건다"""
+    F = []
+    for x, d in per.items():
+        ms = {metric(c) for c in d['cols']}
+        for c in d['cols']:
+            v = [(t, d['rows'][t][c]) for t in sorted(d['rows']) if isinstance(d['rows'][t].get(c), (int, float))]
+            if not v: continue
+            m = metric(c); mx = max(v, key=lambda z: z[1]); first = next((t for t, z in v if z > 0), None)
+            if re.search(r'(?i)drop|error|miss|crc|shortage|full', m) and mx[1] > 0:
+                tot = re.match(r'^drop (rx|tx)_drops/s$', m)      # 합계 카운터: 세부 카운터(rx_drop_*)가 함께 있으면 세부만 본다(두 번 세지 않는다)
+                if tot and any(z.startswith('drop %s_drop_' % tot.group(1)) for z in ms): continue
+                if re.search(BENIGN, m): F.append(['Info', nm.get(x, x), c, 'Dropped by design (IPv6 or unsupported destination or protocol, such as IPv6 neighbor discovery on an IPv4-only uplink): up to %s at %s. Usually harmless' % (mx[1], iso(mx[0])[11:]), iso(first)])
+                else: F.append(['Warning', nm.get(x, x), c, 'Drops or errors during the window: up to %s at %s, first seen %s' % (mx[1], iso(mx[0])[11:], iso(first)[11:]), iso(first)])
+            elif m == 'GFW half-open':      # 몇 개는 평소에도 있다. 기간 동안 크게 늘었을 때만
+                a = v[0][1]
+                if mx[1] >= 100 and mx[1] - a >= 100: F.append(['Warning', nm.get(x, x), c, 'Half-open connections rose from %s to %s (highest at %s). Check the top source addresses in the gateway firewall sessions' % (a, mx[1], iso(mx[0])[11:]), iso(mx[0])])
+            elif c.endswith('%'):
+                w, b = pct_lim(c)
+                if mx[1] >= w: F.append(['Critical' if mx[1] >= b else 'Warning', nm.get(x, x), c, 'Reached %s%% at %s (warning from %s%%, critical from %s%%)%s' % (round(mx[1], 1), iso(mx[0])[11:], w, b, '. Readings run on the service cores, so compare with the level outside the collection' if 'service core' in c.lower() else ''), iso(mx[0])])
+    return F
 
 
 def mwant(k, sel):
@@ -82,18 +126,23 @@ class Collect:
             d['states'].append([t, n, tag])
 
     def _go(self, d, xs):
-        f, prev, bad, stop, end = self.fab(), {}, {}, d['_stop'], d['t'] + d['dur']; live = list(xs) if 'live' in d['items'] else []
-        def one(x):
+        f, prev, bad, vts, stop, end = self.fab(), {}, {}, {}, d['_stop'], d['t'] + d['dur']; live = list(xs) if 'live' in d['items'] else []
+        def one(x, ts):      # ts = 이 회차의 예정 시각(읽기 전). 'All values' 표는 이 시각으로 칸을 정한다(읽는 데 걸린 시간 때문에 칸이 밀리지 않게)
             try:
-                g, c = f.sample(x); t = time.time(); o = {k: v for k, v in g.items() if isinstance(v, (int, float))}; q = prev.get(x['id'])
+                g, c = f.sample(x); t = time.time(); vt = g.pop('_vt', None); bad[x['id']] = 0
+                if vt and vt == vts.get(x['id']): return x, t, ts, None, None      # vCenter가 새 20초 값을 아직 만들지 않았다: 같은 값을 다시 기록하지 않는다
+                vts[x['id']] = vt; o = {k: v for k, v in g.items() if isinstance(v, (int, float))}; q = prev.get(x['id'])
                 if q and t > q[0]:
-                    for k, v in c.items():
+                    for k, v in c.items():      # 이름 · 규칙은 실시간 조회(server.py poller)와 같다: 알림 규칙이 양쪽에서 같은 이름으로 걸린다
                         z = (v - q[1][k]) / (t - q[0]) if k in q[1] else -1
                         if z < 0: continue
-                        n = {'rx_bytes': 'Rx Mbps', 'tx_bytes': 'Tx Mbps', 'rx_packets': 'Rx pps', 'tx_packets': 'Tx pps', 'drop': 'Drop pps'}.get(k) or k.split(':', 1)[-1] + ('/s' if k.startswith('d:') else '')
+                        if k.startswith('d:'):
+                            if z > 0 or not k.startswith(('d:rx_', 'd:tx_')): o['drop %s/s' % k[2:]] = z
+                            continue
+                        n = {'rx_bytes': 'Rx Mbps', 'tx_bytes': 'Tx Mbps', 'rx_packets': 'Rx pps', 'tx_packets': 'Tx pps', 'drop': 'Drop pps'}.get(k) or k.split(':', 1)[-1]
                         o[n] = z * 8e-6 if k.endswith('_bytes') or k.startswith('b:') else z
-                prev[x['id']] = (t, c); bad[x['id']] = 0; return x, t, {k: round(v, 3) for k, v in o.items()}, ''
-            except Exception as e: bad[x['id']] = bad.get(x['id'], 0) + 1; return x, time.time(), None, str(e) or type(e).__name__
+                prev[x['id']] = (t, c); return x, t, ts, {k: round(v, 3) for k, v in o.items()}, ''
+            except Exception as e: bad[x['id']] = bad.get(x['id'], 0) + 1; return x, time.time(), ts, None, str(e) or type(e).__name__
         try:
             if 'state' in d['items'] and not d.get('_resume'): self._state(d, xs, 'start')
             end = d['t1'] = time.time() + (d.pop('_rem', None) or d['dur'])      # 기간은 시작 상태를 읽은 다음부터 잰다
@@ -102,11 +151,13 @@ class Collect:
                 while time.time() < end and not stop.is_set():
                     d['stage'], d['now'] = 'Live metrics', ''
                     if live:
-                        for x, t, v, e in p.map(one, live):
+                        for x, t, ts, v, e in p.map(one, live, [nx] * len(live)):
                             d['calls'] += 1
-                            if v is None: d['err'][self.label(x)] = e; continue
+                            if v is None:
+                                if e: d['err'][self.label(x)] = e
+                                continue
                             d['last'][x['id']] = [t, v]
-                            h.write(json.dumps([round(t, 2), x['id'], v], ensure_ascii=False) + '\n')
+                            h.write(json.dumps([round(t, 2), x['id'], v, round(ts, 2)], ensure_ascii=False) + '\n')      # 넷째 값 = 예정 시각
                             if self.on_value:
                                 try: self.on_value(x['id'], t, v)
                                 except Exception: pass
@@ -163,11 +214,12 @@ class Collect:
 
     def list(self): return [dict(self.pub(self.run[r['id']]) if r['id'] in self.run else dict(json.loads(r['doc']), state=r['state']), exp=r['exp'], size=sum(e.stat().st_size for e in os.scandir(self.p(r['id']))) if os.path.isdir(self.p(r['id'])) else 0) for r in self.s.q('select id,doc,state,exp from coll order by t desc limit 200')]
 
-    def live(self, i):
+    def live(self, i, slot=False):
+        """(시각, 개체, 값). slot=True 면 넷째로 예정 시각(예전 파일은 읽은 시각)을 붙인다"""
         M = (self.doc(i) or {}).get('m') or {}
-        for t, x, v in self._live(i):
-            sel = M.get(x)
-            yield t, x, ({k: z for k, z in v.items() if mwant(k, sel)} if sel else v)
+        for r in self._live(i):
+            t, x, v = r[:3]; sel = M.get(x); v = {k: z for k, z in v.items() if mwant(k, sel)} if sel else v
+            yield (t, x, v, r[3] if len(r) > 3 else t) if slot else (t, x, v)
 
     def _live(self, i):
         try:
@@ -199,8 +251,8 @@ class Collect:
         import xlsx
         r = self.result(i); nm = {o['id']: o['name'] for o in r['objs']}; iso = lambda t: time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t)) if t else ''
         z_ = time.strftime('%z'); tz = 'UTC%s:%s' % (z_[:3], z_[3:]); per = {}
-        for t, x, o in self.live(i):
-            d = per.setdefault(x, {'cols': [], 'rows': {}}); row = d['rows'].setdefault(int(round(t)), {})
+        for t, x, o, ts in self.live(i, slot=True):
+            d = per.setdefault(x, {'cols': [], 'rows': {}, 'slot': {}}); row = d['rows'].setdefault(int(round(t)), {}); d['slot'][int(round(t))] = ts
             for k, v in o.items():
                 if k not in d['cols']: d['cols'].append(k)
                 row[k] = v
@@ -210,28 +262,17 @@ class Collect:
         for x, d in per.items():
             for c in d['cols']: allc.append((x, c))
             for t, row in d['rows'].items():
-                k = int(round(t / iv) * iv); o = allr.setdefault(k, {})
+                k = int(round(d['slot'].get(t, t) / iv) * iv); o = allr.setdefault(k, {})      # 예정 시각 기준: 회차마다 칸 하나
                 for c, v in row.items(): o[(x, c)] = v
         allh = ['Time (%s)' % tz] + ['%s · %s' % (nm.get(x, x), c) for x, c in allc]; allR = [[iso(t)] + [allr[t].get(k, '') for k in allc] for t in sorted(allr)]
         sh = ('Summary', ['Object', 'Metric', 'Samples', 'Lowest', 'Average', 'Highest', 'Highest at', 'Last'], [s_[:6] + [iso(s_[6]), s_[7]] for s_ in r['sum']])
         ch = ('Changes', ['Between', 'And', 'Severity', 'Device', 'Object', 'Type', 'Item', 'What changed', 'Before', 'After', 'Note'], [[iso(c['t0']), iso(c['t1']), c['sev'], c['dev'], c['obj'], c['cat'], c['item'], c['what'], c['a'], c['b'], c.get('why', '')] for c in r['changes']])
         # 먼저 볼 것(nsx-analyzer와 같은 기준): 그 시간 동안 생긴 드롭 · 오류, half-open, 높은 사용률, 상태 변화
-        F = []; sev = {'bad': 'Critical', 'warn': 'Warning', 'info': 'Info'}
-        for x, d in per.items():
-            for c in d['cols']:
-                v = [(t, d['rows'][t][c]) for t in sorted(d['rows']) if isinstance(d['rows'][t].get(c), (int, float))]
-                if not v: continue
-                mx = max(v, key=lambda z: z[1]); first = next((t for t, z in v if z > 0), None)
-                if re.search(r'drop|error|miss|crc|shortage|full', c, re.I) and mx[1] > 0:
-                    F.append(['Warning', nm.get(x, x), c, 'Drops or errors during the window: up to %s at %s, first seen %s' % (mx[1], iso(mx[0])[11:], iso(first)[11:]), iso(first)])
-                elif re.search(r'half-open', c, re.I) and mx[1] > 0:
-                    F.append(['Warning', nm.get(x, x), c, 'Half-open connections (SYN without answer): up to %s at %s. The far side is not answering or a scan is running' % (mx[1], iso(mx[0])[11:]), iso(first)])
-                elif c.endswith('%') and mx[1] >= 90:
-                    F.append(['Critical' if mx[1] >= 95 else 'Warning', nm.get(x, x), c, 'Reached %s%% at %s%s' % (round(mx[1], 1), iso(mx[0])[11:], '. Readings run on the service cores, so compare with the level outside the collection' if 'service core' in c.lower() else ''), iso(mx[0])])
+        F = findings(per, nm, iso); sev = {'bad': 'Critical', 'warn': 'Warning', 'info': 'Info'}
         for c in r['changes']: F.append([sev.get(c['sev'], 'Info'), c['dev'], c['item'] or c['cat'], '%s: %s -> %s (between %s and %s)' % (c['what'], c['a'], c['b'], iso(c['t0'])[11:], iso(c['t1'])[11:]), iso(c['t1'])])
         F.sort(key=lambda z: (['Critical', 'Warning', 'Info'].index(z[0]) if z[0] in ('Critical', 'Warning', 'Info') else 3, z[4]))
         fh = ['Severity', 'Object', 'Item', 'What happened', 'Time']
-        if not F: F = [['OK', '', '', 'No drops, errors, half-open connections, utilization of 90% or more, or state changes during the window', '']]
+        if not F: F = [['OK', '', '', 'No drops, errors, rising half-open connections, high utilization or state changes during the window', '']]
         info = [['Name', r.get('name', '')], ['Started', iso(r['t'])], ['Ended', iso(r.get('end') or 0)], ['First value', iso(min(allr)) if allr else ''], ['Last value', iso(max(allr)) if allr else ''], ['Values cover', ('%d min %d s' % divmod(max(allr) - min(allr), 60)) if allr else ''], ['Time zone', tz], ['Interval', '%s s' % r.get('iv', '')], ['Objects', ', '.join(o['name'] for o in r['objs'])], ['Collected', ', '.join(r.get('items', []))], ['Samples', r.get('n', '')], ['By', r.get('who', '')], ['', ''],
                 ['Sheet', 'What it shows'], ['Findings', 'Look here first: drops and errors, half-open connections, high utilization and state changes during the window'], ['All values', 'Every metric of every object, one row per interval. Counters are shown as per-second rates'], ['Summary', 'Lowest, average and highest value of each metric, and when the highest was seen'], ['Changes', 'State that changed between snapshots (BGP, routes, HA, tunnels, LB members)'], ['<object>', 'The values of one object']]
         if fm == 'xlsx': return xlsx.book([('Run info', ['Item', 'Value'], info), ('Findings', fh, F), ('All values', allh, allR), sh, ch if r['changes'] else ('Changes', ch[1], [['', '', '', '', '', '', '', 'No state change was found' if 'state' in r.get('items', []) else 'State was not compared (option not selected)', '', '', '']])] + data)

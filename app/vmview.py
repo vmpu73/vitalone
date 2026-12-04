@@ -161,9 +161,9 @@ def perf_rows(series, n):
     pct = lambda ms: ms / 20000 * 100
     D = [('CPU used %', 'cpu.usage.average', lambda v: v / 100, 'Below 90', (90, None)),
          ('CPU ready per vCPU %', 'cpu.ready.summation', lambda v: pct(v) / n, 'Below 5', (5, 10)),
-         ('Co-stop %', 'cpu.costop.summation', lambda v: pct(v), 'Below 3', (3, None)),
-         ('Waiting for swap-in %', 'cpu.swapwait.summation', lambda v: pct(v), '0', (1, 5)),
-         ('Held back by CPU limit %', 'cpu.maxlimited.summation', lambda v: pct(v), '0', (1, None)),
+         ('Co-stop per vCPU %', 'cpu.costop.summation', lambda v: pct(v) / n, 'Below 3', (3, None)),
+         ('Waiting for swap-in per vCPU %', 'cpu.swapwait.summation', lambda v: pct(v) / n, '0', (1, 5)),
+         ('Held back by CPU limit per vCPU %', 'cpu.maxlimited.summation', lambda v: pct(v) / n, '0', (1, None)),
          ('Memory used (active) %', 'mem.usage.average', lambda v: v / 100, '', None),
          ('Memory active GB', 'mem.active.average', lambda v: v / 1048576, '', None),
          ('Memory consumed GB', 'mem.consumed.average', lambda v: v / 1048576, '', None),
@@ -191,9 +191,9 @@ def perf_rows(series, n):
 
 
 HINT = {'CPU ready per vCPU %': 'The VM waits for a physical core: the host is busy or the VM has more vCPUs than it uses. Check host CPU and the vCPU count.',
-        'Co-stop %': 'vCPUs of this VM wait for each other: usually too many vCPUs. Reduce vCPUs to what the application uses.',
-        'Waiting for swap-in %': 'The VM waits for memory pages to come back from swap: host memory is short.',
-        'Held back by CPU limit %': 'A CPU limit on the VM or its resource pool stops it. Remove or raise the limit.',
+        'Co-stop per vCPU %': 'vCPUs of this VM wait for each other: usually too many vCPUs. Reduce vCPUs to what the application uses.',
+        'Waiting for swap-in per vCPU %': 'The VM waits for memory pages to come back from swap: host memory is short.',
+        'Held back by CPU limit per vCPU %': 'A CPU limit on the VM or its resource pool stops it. Remove or raise the limit.',
         'Ballooned GB': 'The host reclaimed memory from the guest: host memory is short or a memory limit is set.',
         'Swapped GB': 'Part of the VM memory is on disk. Even after memory is free again, it returns only when used.',
         'Disk latency (highest) ms': 'Storage answers slowly. Compare with the datastore and other VMs on the same datastore.',
@@ -222,11 +222,11 @@ def perf(f, x):
     d = esxtop_once(sh); v = next((z for z in d['vm'] if z['name'] == x['name']), None)
     if not v: raise RuntimeError('esxtop on %s does not list VM %s. It may be off or on another host' % (h['name'], x['name']))
     k1 = max(1, v['vcpu']); F = []
-    rows = [['CPU used %', round(v['used'], 1), 'Below %d (100 per vCPU)' % (90 * k1)], ['CPU ready per vCPU %', v['rdy1'], 'Below 5'], ['CPU ready, highest vCPU %', v['rdymax'], 'Below 10'], ['Co-stop %', v['cstp'], 'Below 3'],
-            ['Waiting for swap-in %', v['swpwt'], '0'], ['Held back by CPU limit %', v['mlmtd'], '0'], ['Memory size GB', round(v['mem'] / 1024, 1), ''], ['Memory consumed GB', round(v['cons'] / 1024, 1), ''], ['Memory touched (active) GB', round(v['touch'] / 1024, 1), ''],
+    rows = [['CPU used %', round(v['used'], 1), 'Below %d (100 per vCPU)' % (90 * k1)], ['CPU ready per vCPU %', v['rdy1'], 'Below 5'], ['CPU ready, highest vCPU %', v['rdymax'], 'Below 10'], ['Co-stop per vCPU %', round(v['cstp'] / k1, 2), 'Below 3'],
+            ['Waiting for swap-in per vCPU %', round(v['swpwt'] / k1, 2), '0'], ['Held back by CPU limit per vCPU %', round(v['mlmtd'] / k1, 2), '0'], ['Memory size GB', round(v['mem'] / 1024, 1), ''], ['Memory consumed GB', round(v['cons'] / 1024, 1), ''], ['Memory touched (active) GB', round(v['touch'] / 1024, 1), ''],
             ['Ballooned GB', round(v['balloon'] / 1024, 2), '0'], ['Swapped GB', round(v['swap'] / 1024, 2), '0'], ['Compressed GB', round(v['zip'] / 1024, 2), '0']]
     def mark(r):
-        lab, val = r[0], r[1]; th = {'CPU ready per vCPU %': (5, 10), 'CPU ready, highest vCPU %': (10, 20), 'Co-stop %': (3, None), 'Waiting for swap-in %': (1, 5), 'Held back by CPU limit %': (1, None), 'Ballooned GB': (0.01, None), 'Swapped GB': (0.01, 1), 'Compressed GB': (0.01, None)}.get(lab)
+        lab, val = r[0], r[1]; th = {'CPU ready per vCPU %': (5, 10), 'CPU ready, highest vCPU %': (10, 20), 'Co-stop per vCPU %': (3, None), 'Waiting for swap-in per vCPU %': (1, 5), 'Held back by CPU limit per vCPU %': (1, None), 'Ballooned GB': (0.01, None), 'Swapped GB': (0.01, 1), 'Compressed GB': (0.01, None)}.get(lab)
         if not th: return r + ['']
         s = judge(val, *th)
         if s != 'ok': F.append((s, '%s is %s (normal: %s). %s' % (lab, val, r[2], HINT.get(lab, ''))))
@@ -286,7 +286,7 @@ def vnics(f, x):
             t = (d.get(XT) or '').replace('Virtual', ''); b = d.find('backing'); nw = ''
             if b is not None:
                 nw = b.findtext('deviceName') or ''
-                if not nw and b.find('port') is not None: nw = b.findtext('port/portgroupKey') or ''
+                if not nw and b.find('port') is not None: k_ = b.findtext('port/portgroupKey') or ''; nw = net.get(k_, k_)      # 포트그룹 ID 대신 이름
                 if not nw and b.findtext('opaqueNetworkId'): nw = 'NSX segment ' + b.findtext('opaqueNetworkId')
             ip, gn, _ = ips.get(mac.lower(), ('', '', ''))
             vcrows[mac.lower()] = [d.findtext('deviceInfo/label') or '', mac, gn or nw, t, V('ok' if d.findtext('connectable/connected') == 'true' else 'bad', 'Connected' if d.findtext('connectable/connected') == 'true' else 'Not connected'), 'Yes' if d.findtext('connectable/startConnected') == 'true' else 'No', ip]

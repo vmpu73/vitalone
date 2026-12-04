@@ -36,7 +36,7 @@ def raw(k, L):
         for l in L:
             if re.match(r'\[\w+\]', l): sec = l.strip('[] \n')
             m = re.match(r'\s*-?\s*(\d+\.\d+\.\d+\.\d+)\s+(.*)', l)
-            if m: s = re.search(r'\b(connected|not connected|disconnected|standby|down|up)\b', m.group(2), re.I); o.append({'Peer': '%s %s' % (sec, m.group(1)), 'State': s.group(1).lower() if s else m.group(2).strip()[:40]})
+            if m: s = re.search(r'\b(not connected|not used|connected|disconnected|standby|down|up)\b', m.group(2), re.I); o.append({'Peer': '%s %s' % (sec, m.group(1)), 'State': s.group(1).lower() if s else m.group(2).strip()[:40]})
     elif k == 'nic':
         for l in L:
             m = re.match(r'(vmnic\d+)\s+\S+\s+\S+\s+(\S+)\s+(\S+)\s+(\d+)\s+\S+\s+\S+\s+(\d+)', l)
@@ -112,13 +112,18 @@ def diff(A, B, ta, tb):
     """A 이전, B 이후. 변경 목록과 무엇을 몇 개 비교했는지."""
     a, b = parse(A), parse(B); ch, cat, gap = [], {}, max(0, tb - ta)
     for key in sorted(set(a) | set(b)):
-        dev, obj, kind, k = key; name, ids, fields, gone, new, _ = R[(kind, k)]; c = cat.setdefault(name, {'n': 0, 'ch': 0, 'unk': 0, 'sev': 'ok'})
+        dev, obj, kind, k = key; name, ids, fields, gone, new, _ = R[(kind, k)]; c = cat.setdefault(name, {'n': 0, 'ch': 0, 'unk': 0, 'sev': 'ok', 'why': []})
         def add(sv, item, what, x, y, why=''):
             ch.append({'sev': sv, 'cat': name, 'dev': dev, 'obj': obj, 'item': item, 'what': what, 'a': x, 'b': y, 'why': why}); c['ch'] += 1; o = ('ok', 'info', 'warn', 'bad')
             if o.index(sv) > o.index(c['sev']): c['sev'] = sv
         x, y = a.get(key), b.get(key)
         if x is None or y is None:
-            c['unk'] += 1
+            c['unk'] += 1; it = 'All items'
+            if key not in a: w = 'Not in the earlier state (saved by an earlier VitalOne version, or not present then)'
+            elif x is None: w = 'Could not be read when the earlier state was saved'
+            elif key not in b: w = 'Not in the later state'; add('warn', it, 'Not found now', 'Present', 'Missing', 'Read in the earlier state but not now: removed, or the device could not be read')
+            else: w = 'Could not be read now'; add('warn', it, 'Could not be read now', 'Read', 'Error', 'Check the device connection and read it again')
+            if w not in c['why']: c['why'].append(w)
             continue
         K = lambda r: tuple(r.get(i, '') for i in ids); X, Y = {}, {}
         for r in x: X[K(r)] = r
@@ -127,21 +132,26 @@ def diff(A, B, ta, tb):
         for i in sorted(set(X) | set(Y)):
             it = ' '.join(z for z in i if z); r, q = X.get(i), Y.get(i)
             if q is None:
-                if gone: add('bad' if k in ('rt', 'fwd') and i[0] in ('0.0.0.0/0', '::/0') else gone, it, 'Removed', 'Present', 'Missing', 'Present before, not found now')
+                if gone: add('bad' if k in ('rt', 'fwd') and i[0] in ('0.0.0.0/0', '::/0') or k == 'route' and i[0].startswith('default') else gone, it, 'Removed', 'Present', 'Missing', 'Present before, not found now')
                 continue
             if r is None:
                 if new: add(new, it, 'Added', 'Missing', 'Present')
                 continue
             for f, sv in fields.items():
                 u, v = clean(r.get(f, '')), clean(q.get(f, ''))
+                if u == v and r.get(f) != q.get(f) and k == 'cl' and re.search(r'active|standby', u, re.I): add('warn', it, 'Changed and came back', r.get(f), q.get(f), 'The HA state changed between the two states and returned to the same state'); continue
                 if u == v or not u and not v: continue
+                if f == 'Link' and 'not in use' in (u.lower(), v.lower()) and {u.lower(), v.lower()} <= {'not in use', 'down'}: continue      # 쓰지 않는 포트: 예전 판은 down, 지금 판은 Not in use로 표시
+                if k == 'ctl': sv = 'info' if any(clean(z.get('State', '')).lower() == 'connected' for z in Y.values()) else 'bad'      # 연결된 컨트롤러가 바뀌는 것은 평상시 재분배다. 하나도 연결되지 않았을 때만 장애
+                if k == 'dvs' and f == 'Value' and sorted(u.replace(' ', '').split(',')) == sorted(v.replace(' ', '').split(',')): continue      # Uplinks 순서만 다른 것
                 if v.lower() in UPW and u.lower() not in UPW: sv = 'info'      # 좋아진 변경
                 if f == 'Up' and num(v) is not None and num(u) is not None and num(v) > num(u): sv = 'info'
-                if f == 'Value' and k == 'cl' and not re.search(r'down|fail|unknown|error|disc', v, re.I): sv = 'warn' if re.search(r'active|standby', u + v, re.I) else 'info'
+                if f == 'Value' and k == 'cl' and not re.search(r'down|fail|unknown|error|disc', v, re.I): sv = 'warn' if re.search(r'active|standby', u + v, re.I) or 'last down' in it.lower() else 'info'
                 add(sv, it, f, u or '(empty)', v or '(empty)', 'Failover occurred' if k == 'cl' and re.search(r'active|standby', u, re.I) and re.search(r'active|standby', v, re.I) else '')
             if k == 'bgp':
                 u, v = sec(r.get('Uptime')), sec(q.get('Uptime'))
-                if u is not None and v is not None and r.get('State') == q.get('State') and v + 7200 < u + gap and v < u: add('warn', it, 'Session restarted', r['Uptime'], q['Uptime'], 'The neighbor went down and came back between the two states')
+                ut = q.get('Uptime') or ''; tol = 5 if ':' in ut else 7200 if 'w' in ut else 120      # 표기의 해상도만큼 여유: hh:mm:ss 초, XdYhZm 분, XwYdZh 시간
+                if u is not None and v is not None and r.get('State') == q.get('State') and v < u + gap - tol: add('warn', it, 'Session restarted', r['Uptime'], q['Uptime'], 'The neighbor went down and came back between the two states')
                 for f, big in (('Received prefixes', True), ('Advertised prefixes', False)):
                     m, n = num(r.get(f)), num(q.get(f))
                     if m is not None and n is not None and m != n: add('bad' if m and not n else 'warn' if n < m * .9 else 'info', it, f, str(m), str(n))

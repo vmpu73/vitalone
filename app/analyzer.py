@@ -222,13 +222,14 @@ def _ip(b, i):
     return "%d.%d.%d.%d" % (b[i], b[i + 1], b[i + 2], b[i + 3])
 
 
-def pcap_packets(path):
+def pcap_packets(path, inner=False):
     """Yield one dict per packet, from a classic pcap OR a pcapng file.
 
     Both are needed on the same box: tcpdump and tcpdump-uw write classic
     pcap, while pktcap-uw writes pcapng (its files start with 0a 0d 0d 0a).
     Never raises on a truncated file - a capture that was killed mid-write
-    still gets read up to the last whole packet.
+    still gets read up to the last whole packet. inner=True reads a Geneve
+    (UDP 6081) packet as the frame it carries, so vmnic and vNIC flows match.
     """
     try:
         fh = open(path, "rb")
@@ -241,7 +242,7 @@ def pcap_packets(path):
         magic = head[:4]
         if magic == b"\x0a\x0d\x0d\x0a":
             fh.seek(0)
-            for pkt in _pcapng_packets(fh):
+            for pkt in _pcapng_packets(fh, inner):
                 yield pkt
             return
         if magic == b"\xd4\xc3\xb2\xa1":
@@ -272,11 +273,11 @@ def pcap_packets(path):
                 pkt["proto"] = "other"
                 yield pkt
                 continue
-            _decode_eth(data, pkt)
+            _decode_eth(data, pkt, inner)
             yield pkt
 
 
-def _pcapng_packets(fh):
+def _pcapng_packets(fh, inner=False):
     """pcapng: section header -> interface descriptions -> packet blocks.
     Only what pktcap-uw writes is needed: SHB, IDB, EPB and simple packets."""
     import struct
@@ -325,7 +326,7 @@ def _pcapng_packets(fh):
             data = body[20:20 + caplen]
             pkt = {"t": ((tsh << 32) | tsl) * tsresol, "len": wirelen, "vlan": None}
             if linktype == 1:
-                _decode_eth(data, pkt)
+                _decode_eth(data, pkt, inner)
             else:
                 pkt["proto"] = "other"
             yield pkt
@@ -334,13 +335,13 @@ def _pcapng_packets(fh):
             data = body[4:]
             pkt = {"t": 0.0, "len": wirelen, "vlan": None}
             if linktype == 1:
-                _decode_eth(data, pkt)
+                _decode_eth(data, pkt, inner)
             else:
                 pkt["proto"] = "other"
             yield pkt
 
 
-def _decode_eth(data, pkt):
+def _decode_eth(data, pkt, inner=False):
     if len(data) < 14:
         pkt["proto"] = "other"
         return
@@ -382,6 +383,15 @@ def _decode_eth(data, pkt):
         pkt["sport"] = _u16(data, l4)
         pkt["dport"] = _u16(data, l4 + 2)
         pkt["plen"] = max(0, _u16(data, l4 + 4) - 8)
+        g = l4 + 8                                    # Geneve: 8 bytes + options, carrying Ethernet (0x6558)
+        if inner and pkt["dport"] == 6081 and len(data) >= g + 8 and data[g] >> 6 == 0 and _u16(data, g + 2) == 0x6558:
+            e = g + 8 + (data[g] & 0x3f) * 4
+            if len(data) >= e + 14:
+                for k in [k for k in pkt if k not in ("t", "len")]:
+                    del pkt[k]
+                pkt["vlan"], pkt["vni"] = None, _u32(data, g + 4) >> 8
+                _decode_eth(data[e:], pkt)
+                return
         # RADIUS: code and identifier are the first two bytes of the payload
         if len(data) >= l4 + 10:
             pkt["l7code"] = data[l4 + 8]
